@@ -577,6 +577,12 @@ public class MainActivity extends NativeActivity {
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent e) {
         int k = e.getKeyCode();
+        // media keys (headset, car, keyboard) while Snowbeat is in front: NativeActivity would hand them to the UI,
+        // which ignores them, so they never reached the media session
+        if (android.view.KeyEvent.isMediaSessionKey(k)) {
+            getSystemService(android.media.AudioManager.class).dispatchMediaKeyEvent(e);
+            return true;
+        }
         if (k != android.view.KeyEvent.KEYCODE_VOLUME_UP && k != android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
             return super.dispatchKeyEvent(e);
         }
