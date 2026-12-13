@@ -2416,6 +2416,10 @@ impl Library {
             let folder = Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             return self.play_at(&format!("folder{SEP}{folder}{TRACK}{path}"), now).map(|p| p.or_else(|| Some(Play { paths: vec![path.into()], index: 0, shuffle: false, album: false })));
         }
+        // a list's Shuffle item (Android Auto): that list's songs, shuffled
+        if let Some(node) = id.strip_prefix("shuffle").and_then(|r| r.strip_prefix(SEP)) {
+            return Ok(self.play_at(node, now)?.map(|p| Play { shuffle: true, index: 0, ..p }));
+        }
         if let Some(seed) = id.strip_prefix("mix").and_then(|r| r.strip_prefix(SEP)) {
             return self.instant_mix(seed, now);
         }

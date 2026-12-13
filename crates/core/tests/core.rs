@@ -186,6 +186,8 @@ fn albums_with_one_title_can_merge() {
     let songs = lib.children(&a[0].id).unwrap();
     assert_eq!(songs.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["1. Song 1", "2. Song 2"]);
     assert!(lib.play(&a[0].id).unwrap().unwrap().album, "album gain for the merged album");
+    let sh = lib.play("shuffle\u{1f}all").unwrap().expect("a list's Shuffle item plays");
+    assert!(sh.shuffle && sh.paths.len() == 2, "every song in the list, shuffled");
 
     // duplicates: the same title and artist at the same length, in two folders
     assert!(lib.children("duplicates").unwrap().is_empty());
