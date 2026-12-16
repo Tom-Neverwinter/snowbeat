@@ -819,7 +819,13 @@ public class PlaybackService extends MediaBrowserService {
             }, "recent").start();
             return;
         }
-        new Thread(() -> result.sendResult(browse(parent == null ? ROOT : parent)), "browse").start();
+        new Thread(() -> {
+            long t0 = SystemClock.elapsedRealtime();
+            List<MediaItem> items = browse(parent == null ? ROOT : parent);
+            result.sendResult(items);
+            // Android Auto wants a browse answer within 10 s (DR-3); the slow lists show up here
+            Log.i(TAG, "browse " + (parent == null ? ROOT : parent.split("\u001f")[0]) + ": " + items.size() + " items in " + (SystemClock.elapsedRealtime() - t0) + " ms");
+        }, "browse").start();
     }
 
     /** A node's items, plus the car's tabs root. */

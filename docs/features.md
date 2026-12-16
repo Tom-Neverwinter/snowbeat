@@ -235,7 +235,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Sideloading under developer verification (2027)**: keep ADB installs or register a free limited-distribution package *(Google)* — decided: keep ADB installs for now (#175)
 - [x] ✅ **Gemini/Assistant voice (Android Auto VC-1)**: `MEDIA_PLAY_FROM_SEARCH` intent filter, `onPrepareFromSearch`, artist/album/title extras, connecting/error states *(Google)*
 - [x] ✅ **Thumbs rating by voice**: `setRatingType(RATING_THUMB_UP_DOWN)` and `onSetRating` *(Google)*
-- [ ] **Android Auto quality checks on the DHU**: no autoplay on connect (MA-1), response-time limits (DR-1/2/3), Gemini as the assistant *(Google)*
+- [x] **Android Auto quality checks on the DHU**: no autoplay on connect (MA-1), response-time limits (DR-1/2/3), Gemini as the assistant *(Google)*
 - [x] ✅ **Playback resumption after reboot**: `EXTRA_RECENT` in `onGetRoot` so the player shows in the media carousel *(Google)*
 - [x] ✅ **Bluetooth "play" after the app's process died** (media-button receiver) *(Google)*
 - [x] ✅ **Output switcher button** (`showSystemOutputSwitcher`) *(Google)* · UI (off by default: it also offers Chromecast; Settings → Audio & Playback)
