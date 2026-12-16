@@ -548,7 +548,14 @@ impl Decoder {
     }
 
     /// `verify`: have the decoder check the file's own checksum (FLAC's MD5), read back by [`Decoder::verify`].
+    /// A decoder bug that panics on a strange file makes the file unreadable instead of taking down the player
+    /// thread (and every control with it).
     pub fn open_with(path: &Path, verify: bool) -> Result<Self, String> {
+        std::panic::catch_unwind(|| Self::open_unguarded(path, verify))
+            .unwrap_or_else(|_| Err(format!("{}: the decoder failed on this file", path.display())))
+    }
+
+    fn open_unguarded(path: &Path, verify: bool) -> Result<Self, String> {
         if is_url(path) {
             #[cfg(feature = "net")]
             return Self::open_stream(path);
@@ -831,7 +838,19 @@ impl Decoder {
     /// The next block of interleaved stereo samples; `None` at the end of the file (or CUE track) or on an
     /// unrecoverable error.
     #[allow(clippy::should_implement_trait)]
+    /// The next block of samples; None at the end, or for good once the decoder has panicked on the file.
     pub fn next(&mut self) -> Option<Vec<f32>> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.next_unguarded())) {
+            Ok(v) => v,
+            Err(_) => {
+                crate::log("the decoder failed partway through a file; it ends there");
+                self.cue_left = Some(0); // its state is unknown now: nothing more comes out
+                None
+            }
+        }
+    }
+
+    fn next_unguarded(&mut self) -> Option<Vec<f32>> {
         let Some(left) = self.cue_left else { return self.next_block() };
         if left == 0 {
             return None;
