@@ -1,6 +1,9 @@
 #!/bin/sh
 # Builds android/out/snowbeat-wear.apk, the Wear OS tile (#216): Java only, no Rust, no Gradle. Signed with the
 # same debug key as the phone app, because the Wearable Data Layer only links apps with the same package and key.
+# Install, then let the tile read the watch's copy of Snowbeat's session (Wear OS has no screen for this):
+#   adb -s WATCH install -r android/out/snowbeat-wear.apk
+#   adb -s WATCH shell cmd notification allow_listener app.carplayer/app.carplayer.NowListener
 set -e
 SDK=${ANDROID_HOME:-/d/Android/android-sdk}
 BT=$(ls -d "$SDK"/build-tools/* | tail -1)

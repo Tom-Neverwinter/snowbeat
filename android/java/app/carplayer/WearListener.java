@@ -53,7 +53,8 @@ public class WearListener extends WearableListenerService {
             byte[] b = now();
             Wearable.getNodeClient(c).getConnectedNodes()
                 .addOnSuccessListener(nodes -> {
-                    for (com.google.android.gms.wearable.Node n : nodes) Wearable.getMessageClient(c).sendMessage(n.getId(), NOW, b);
+                    for (com.google.android.gms.wearable.Node n : nodes) Wearable.getMessageClient(c).sendMessage(n.getId(), NOW, b)
+                        .addOnFailureListener(x -> Log.i("CarPlayer", "watch message: " + x));
                 })
                 .addOnFailureListener(x -> Log.i("CarPlayer", "watch: " + x));
         } catch (Throwable t) {

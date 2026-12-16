@@ -37,7 +37,7 @@ public class SnowTile extends TileService {
     @Override
     protected ListenableFuture<TileBuilders.Tile> onTileRequest(RequestBuilders.TileRequest req) {
         String click = req.getCurrentState().getLastClickableId();
-        if (!click.isEmpty()) send(this, "/snowbeat/cmd", click);
+        if (!click.isEmpty() && !NowListener.control(click)) send(this, "/snowbeat/cmd", click);
         // ask the phone what's playing (after a button, give it a moment to act); the tile only redraws when the
         // answer differs from what it shows, so asking on every draw can't loop
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> ask(this), click.isEmpty() ? 0 : 700);
