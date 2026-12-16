@@ -115,9 +115,20 @@ impl Req {
     }
 }
 
+/// One line, at most 8 KB: anyone on the network can connect, before any password, and a line with no end
+/// would otherwise grow until the app runs out of memory.
+fn read_line(r: &mut BufReader<TcpStream>, line: &mut String) -> io::Result<usize> {
+    const MAX: u64 = 8192;
+    let n = r.by_ref().take(MAX).read_line(line)?;
+    if n as u64 == MAX && !line.ends_with('\n') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(n)
+}
+
 fn read_req(r: &mut BufReader<TcpStream>) -> io::Result<Option<Req>> {
     let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+    if read_line(r, &mut line)? == 0 {
         return Ok(None);
     }
     let mut it = line.split_whitespace();
@@ -125,7 +136,7 @@ fn read_req(r: &mut BufReader<TcpStream>) -> io::Result<Option<Req>> {
     let mut headers = HashMap::new();
     for _ in 0..100 {
         let mut h = String::new();
-        if r.read_line(&mut h)? == 0 || h.trim().is_empty() {
+        if read_line(r, &mut h)? == 0 || h.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
@@ -200,15 +211,15 @@ impl Read for Body<'_> {
         }
         if self.chunked && self.left == 0 {
             let mut line = String::new();
-            self.r.read_line(&mut line)?;
+            read_line(self.r, &mut line)?;
             if line.trim().is_empty() {
                 line.clear();
-                self.r.read_line(&mut line)?;
+                read_line(self.r, &mut line)?;
             }
             let size = u64::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
             if size == 0 {
                 let mut t = String::new();
-                while self.r.read_line(&mut t)? > 0 && !t.trim().is_empty() {
+                while read_line(self.r, &mut t)? > 0 && !t.trim().is_empty() {
                     t.clear();
                 }
                 self.done = true;
@@ -305,11 +316,20 @@ fn handle(ctx: &Ctx, req: &Req, body: &mut Body, resp: &mut Resp) -> io::Result<
             let Some(dest) = req.h("destination").and_then(rel_path).and_then(|d| resolve(ctx, &d).filter(|_| !d.is_empty())) else {
                 return resp.status("400 Bad Request");
             };
-            let existed = dest.exists();
+            let Ok(src) = fs::canonicalize(&full) else { return resp.status("404 Not Found") };
+            // storage that ignores case sees `Beatles` as `beatles` already there: deleting it would delete the source
+            let same = fs::canonicalize(&dest).is_ok_and(|d| d == src);
+            let inside = !same
+                && dest.ancestors().find(|a| a.exists()).and_then(|a| fs::canonicalize(a).ok()).is_some_and(|a| a.starts_with(&src));
+            if inside || (same && req.method == "COPY") {
+                return resp.status("409 Conflict");
+            }
+            let existed = dest.exists() && !same;
             if existed && req.h("overwrite") == Some("F") {
                 return resp.status("412 Precondition Failed");
             }
-            if existed {
+            // a file is replaced by the rename or copy itself; a folder (or a folder onto a file) needs the old one gone
+            if existed && (dest.is_dir() || full.is_dir()) {
                 let _ = if dest.is_dir() { fs::remove_dir_all(&dest) } else { fs::remove_file(&dest) };
             }
             let r = if req.method == "MOVE" { fs::rename(&full, &dest) } else { copy_tree(&full, &dest) };
@@ -889,10 +909,30 @@ mod tests {
         assert!(mv.starts_with("HTTP/1.1 201") && root.join("New/b.mp3").exists(), "{mv}");
         let esc = http(p, &format!("MOVE /New/b.mp3 HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/../b.mp3\r\nConnection: close\r\n\r\n"));
         assert!(esc.starts_with("HTTP/1.1 400"), "{esc}");
+        // a rename that only changes case keeps the folder (case-insensitive storage saw it as already there)
+        let mv = http(p, &format!("MOVE /New HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/new\r\nConnection: close\r\n\r\n"));
+        assert!(mv.starts_with("HTTP/1.1 201") && fs::read(root.join("new/b.mp3")).is_ok(), "{mv}");
+        let mv = http(p, &format!("MOVE /new HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/New\r\nConnection: close\r\n\r\n"));
+        assert!(mv.starts_with("HTTP/1.1 201"), "{mv}");
+        // copying a folder into itself is refused instead of filling the disk
+        let cp = http(p, &format!("COPY /New HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/New/inner\r\nConnection: close\r\n\r\n"));
+        assert!(cp.starts_with("HTTP/1.1 409") && !root.join("New/inner").exists(), "{cp}");
         assert!(http(p, &format!("DELETE /New HTTP/1.1\r\nAuthorization: Basic {auth}\r\nConnection: close\r\n\r\n")).starts_with("HTTP/1.1 204"));
         assert!(!root.join("New").exists());
         // DLNA is off behind a password (DLNA devices can't send one)
         assert!(http(p, "GET /dlna/desc.xml HTTP/1.1\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn an_endless_line_is_cut_off() {
+        let (_root, sh) = setup(false, "");
+        let mut s = TcpStream::connect(("127.0.0.1", sh.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // 64 KB with no newline: the server hangs up after 8 KB; before, it kept reading and waited for more
+        let _ = s.write_all(&vec![b'A'; 64 * 1024]);
+        let mut out = Vec::new();
+        let r = s.read_to_end(&mut out);
+        assert!(!r.is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)), "still reading");
     }
 
     #[test]
