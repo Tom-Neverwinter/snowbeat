@@ -417,7 +417,7 @@ impl DsdiffDecoder {
             if id == b"PROP" && sz >= 4 {
                 let mut prop_type = [0u8; 4];
                 let _ = f.read_exact(&mut prop_type);
-                let end = pos + sz;
+                let end = pos.saturating_add(sz);
                 while f.stream_position().unwrap_or(end) + 12 <= end {
                     let mut sub = [0u8; 12];
                     if f.read_exact(&mut sub).is_err() {
@@ -442,7 +442,11 @@ impl DsdiffDecoder {
                             return Err(err("DST-compressed DSDIFF is not supported yet"));
                         }
                     }
-                    let _ = f.seek(SeekFrom::Start(spos + ssz + (ssz & 1)));
+                    // a huge size would wrap back onto this sub-chunk and read it forever
+                    let snext = spos.saturating_add(ssz).saturating_add(ssz & 1);
+                    if snext <= spos || f.seek(SeekFrom::Start(snext)).is_err() {
+                        break;
+                    }
                 }
             } else if id == b"DSD " {
                 data_start = pos;
@@ -453,8 +457,8 @@ impl DsdiffDecoder {
                 parse_id3v2_text(&mut buf, &mut tags);
             }
 
-            let next = pos + sz + (sz & 1);
-            if f.seek(SeekFrom::Start(next)).is_err() {
+            let next = pos.saturating_add(sz).saturating_add(sz & 1);
+            if next <= pos || f.seek(SeekFrom::Start(next)).is_err() {
                 break;
             }
         }
@@ -961,7 +965,8 @@ impl TtaDecoder {
         let bits = u16::from_le_bytes([hdr[8], hdr[9]]);
         let rate = u32::from_le_bytes(hdr[10..14].try_into().unwrap());
         let total_frames = u32::from_le_bytes(hdr[14..18].try_into().unwrap()) as u64;
-        if !(1..=8).contains(&channels) || !matches!(bits, 8 | 16 | 24) || rate == 0 || total_frames == 0 {
+        // the packet buffer is sized from the rate: a garbage rate would ask for gigabytes
+        if !(1..=8).contains(&channels) || !matches!(bits, 8 | 16 | 24) || !(1..=768_000).contains(&rate) || total_frames == 0 {
             return Err(err("invalid TTA1 stream parameters"));
         }
 
@@ -1010,7 +1015,8 @@ impl FormatDecoder for TtaDecoder {
             self.default_frame_len
         };
         self.cur_frame += 1;
-        if sz < 4 {
+        // a packet is never much bigger than its raw samples; a garbage seek entry would ask for gigabytes
+        if sz < 4 || sz as usize > self.default_frame_len * self.channels * 4 + 1024 {
             return None;
         }
         self.r.seek(SeekFrom::Start(off)).ok()?;

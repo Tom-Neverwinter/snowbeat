@@ -608,6 +608,10 @@ impl Decoder {
     fn open_cue_track(path: &Path, sheet: &Path, n: u32, verify: bool) -> Result<Self, String> {
         let c = crate::cue::parse(sheet).ok_or_else(|| format!("{}: not a usable cue sheet", sheet.display()))?;
         let (start, end) = c.span(n).ok_or_else(|| format!("{}: no track {n}", sheet.display()))?;
+        // a sheet naming a cue (itself, or a loop of them) would recurse until the stack overflows
+        if crate::cue::split(&c.file).is_some() || c.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) {
+            return Err(format!("{}: the cue sheet points at a cue sheet", sheet.display()));
+        }
         let mut d = Self::open_with(&c.file, verify)?;
         let rate = d.rate as u64;
         let len = match end {

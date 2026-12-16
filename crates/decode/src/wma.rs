@@ -125,7 +125,8 @@ impl Header {
             self.duration_100ns = le(b, 40, 8);
             self.preroll_ms = le(b, 56, 8);
             let (min, max) = (le(b, 68, 4), le(b, 72, 4));
-            self.packet_size = if min == max { min as usize } else { 0 };
+            // each packet is allocated at this size: over 1 MB is a broken header (0 is refused as "no fixed size")
+            self.packet_size = if min == max && min <= 1 << 20 { min as usize } else { 0 };
         } else if *g == guid(STREAM_PROPS) && b.get(..16) == Some(&guid(AUDIO_MEDIA)) && self.fmt.is_none() {
             let ts_len = le(b, 40, 4) as usize;
             let ec_len = le(b, 44, 4) as usize;

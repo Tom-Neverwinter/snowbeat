@@ -125,8 +125,9 @@ impl Player {
             let cmd = self.byte(0);
             let len = match cmd {
                 0x4F => {
+                    let v = self.byte(1);
                     if let Some(p) = &mut self.psg {
-                        p.stereo = self.data[self.pos + 1];
+                        p.stereo = v;
                     }
                     2
                 }
@@ -149,7 +150,8 @@ impl Player {
                     self.wait = 882;
                     1
                 }
-                0x66 => match self.loop_at {
+                // a loop point past here (a cut-off file reads as 0x66 forever) would spin without end
+                0x66 => match self.loop_at.filter(|&l| l < self.pos) {
                     Some(l) => {
                         self.pos = l;
                         continue;
@@ -346,6 +348,18 @@ mod tests {
         let crossings = out[4410..].windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
         assert!((760..=830).contains(&crossings), "{crossings}");
         assert!(out.iter().fold(0f32, |m, x| m.max(x.abs())) > 0.1);
+    }
+
+    #[test]
+    fn a_cut_off_file_with_its_loop_point_gone_ends() {
+        // the loop point lies past the cut, so every read there is "end of data": it must end, not spin
+        let mut f = vgm()[..0x46].to_vec();
+        f[0x1C..0x20].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mut p = Player::new(std::sync::Arc::new(f));
+        for _ in 0..10 {
+            p.sample();
+        }
+        assert!(p.ended);
     }
 
     #[test]
