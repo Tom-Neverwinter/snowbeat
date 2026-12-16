@@ -42,7 +42,7 @@ public class PlaybackService extends MediaBrowserService {
     static volatile int lastState = PlaybackState.STATE_NONE;
     /** The cover the widget shows, kept for state-only updates. */
     private Bitmap widgetArt;
-    static final String PLAY_ALL = "app.carplayer.PLAY_ALL", PLAY_SEARCH = "app.carplayer.PLAY_SEARCH", LIKE = "app.carplayer.LIKE", DISLIKE = "app.carplayer.DISLIKE",
+    static final String PLAY_SEARCH = "app.carplayer.PLAY_SEARCH", LIKE = "app.carplayer.LIKE", DISLIKE = "app.carplayer.DISLIKE",
         A_SHUFFLE = "app.carplayer.SHUFFLE", A_REPEAT = "app.carplayer.REPEAT", BACK10 = "app.carplayer.BACK10", FWD10 = "app.carplayer.FWD10",
         STOP = "app.carplayer.STOP";
     private static final String TAG = "Snowbeat", CHANNEL = "playback", ROOT = "root", SHUFFLE = "shuffle";
@@ -775,8 +775,6 @@ public class PlaybackService extends MediaBrowserService {
                     foreground = false;
                 }
             }, 3000);
-        } else if (PLAY_ALL.equals(action)) {
-            playNodeAsync(SHUFFLE);
         } else if (PLAY_ITEM.equals(action)) {
             String item = intent.getStringExtra("id");
             if (RESUME.equals(item) || item == null) callback.onPlay();

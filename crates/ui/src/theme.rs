@@ -96,7 +96,7 @@ pub const SKIN_KEYS: [&str; 10] =
 
 /// `#RGB`, `#RRGGBB` or `#RRGGBBAA`.
 fn hex_colour(v: &str) -> Option<Color32> {
-    let h = v.strip_prefix('#')?;
+    let h = v.strip_prefix('#').filter(|h| h.is_ascii())?; // the slicing below is by byte
     let n = |s: &str| u8::from_str_radix(s, 16).ok();
     match h.len() {
         3 => Some(Color32::from_rgb(n(&h[0..1])? * 17, n(&h[1..2])? * 17, n(&h[2..3])? * 17)),
@@ -448,6 +448,14 @@ pub fn apply_theme(ctx: &Context, theme: AppTheme, ui_style: UiStyle, ui_scale: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skin_colours_parse_and_odd_ones_are_refused() {
+        assert_eq!(hex_colour("#fff"), Some(Color32::WHITE));
+        assert_eq!(hex_colour("#ff000080"), Some(Color32::from_rgba_unmultiplied(255, 0, 0, 128)));
+        // 3 bytes, but "é" is two of them: refused, not a panic slicing inside it
+        assert_eq!(hex_colour("#é0"), None);
+    }
 
     #[test]
     fn accent_replaces_ice_and_darkens_on_light() {

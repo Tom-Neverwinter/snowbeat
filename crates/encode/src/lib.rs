@@ -74,7 +74,6 @@ impl EncodeFormat {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Mp3 { kbps: 320 } => "MP3 320 kbps",
-            Self::Mp3 { kbps: 256 } => "MP3 256 kbps",
             Self::Mp3 { .. } => "MP3 192 kbps",
             Self::M4aAlac => "M4A (ALAC Lossless)",
             Self::Flac => "FLAC (Lossless)",
@@ -92,7 +91,6 @@ impl EncodeFormat {
     pub const fn short_id(self) -> &'static str {
         match self {
             Self::Mp3 { kbps: 320 } => "mp3_320",
-            Self::Mp3 { kbps: 256 } => "mp3_256",
             Self::Mp3 { .. } => "mp3_192",
             Self::M4aAlac => "m4a_alac",
             Self::Flac => "flac",
