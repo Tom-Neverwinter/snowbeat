@@ -252,6 +252,9 @@ struct Shared {
     out_ch: std::sync::atomic::AtomicUsize,
     /// Frames handed to the output that it hasn't played yet (offloaded: seconds), so the position is what's heard.
     unheard: AtomicU64,
+    /// Stutter clues: callbacks that ran out of buffered audio partway, and that found `buf` locked by another thread.
+    dry: AtomicU64,
+    contended: AtomicU64,
     /// Equalizer and limiter, run on the output.
     dsp: Mutex<crate::dsp::Dsp>,
     cv: Condvar,
@@ -268,6 +271,8 @@ impl Default for Shared {
             fmt_gen: AtomicU64::new(0),
             out_ch: std::sync::atomic::AtomicUsize::new(2),
             unheard: AtomicU64::new(0),
+            dry: AtomicU64::new(0),
+            contended: AtomicU64::new(0),
             lost: AtomicBool::new(false),
             status: Mutex::new(Status {
                 replay_gain: true,
@@ -712,6 +717,8 @@ struct Run {
     resume_at: Option<u64>,
     /// The track (index, start) whose output level is in the log (once, 3 s in: a silent build shows up in logcat).
     level_logged: Option<(usize, u64)>,
+    /// (dry, contended, output xruns) when last logged.
+    glitches: (u64, u64, u64),
 }
 
 /// Pause/stop fade-out, and the manual-skip blend when crossfade is off.
@@ -750,6 +757,7 @@ impl Run {
             fade_in_total: 0,
             resume_at: None,
             level_logged: None,
+            glitches: (0, 0, 0),
             out: None,
             dec: None,
             resamp: None,
@@ -889,6 +897,13 @@ impl Run {
             let peak = f32::from_bits(self.sh.out_peak.swap(0, Relaxed));
             log(&format!("level 3 s in: meter {meter:.3}, output peak {peak:.3}, track gain {:.2}", self.cur_gain));
         }
+        let now = (self.sh.dry.load(Relaxed), self.sh.contended.load(Relaxed), self.out.as_ref().map_or(0, |o| o.xruns()));
+        // contention alone isn't a gap (it ran ~4 a minute with no xruns on the Pixel); log only audio that was lost
+        if (now.0, now.2) != (self.glitches.0, self.glitches.2) {
+            let ms = self.buffered() as u64 * 1000 / (rate.max(1) * self.out.as_ref().map_or(2, |o| o.ch) as u64);
+            log(&format!("stutter clues: buffer ran dry {}, lock contended {}, output xruns {} (now {ms} ms buffered)", now.0, now.1, now.2));
+        }
+        self.glitches = now;
     }
 
     fn buffered(&self) -> usize {
@@ -2065,8 +2080,14 @@ pub fn channel_mix(o: &mut [f32], balance: f32, mono: bool) {
 fn fill(sh: &Shared, o: &mut [f32]) {
     let n = {
         // shortcut: a mutex in the audio callback (as in dsd-rst); swap for a lock-free ring if it ever glitches
-        let mut b = sh.buf.lock().unwrap();
+        let mut b = sh.buf.try_lock().unwrap_or_else(|_| {
+            sh.contended.fetch_add(1, Relaxed);
+            sh.buf.lock().unwrap()
+        });
         let n = o.len().min(b.len());
+        if n > 0 && n < o.len() {
+            sh.dry.fetch_add(1, Relaxed);
+        }
         for (x, y) in o.iter_mut().zip(b.drain(..n)) {
             *x = y;
         }
@@ -2252,7 +2273,10 @@ fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
         }
     }
     let st = match try_open(AudioPerformanceMode::PowerSaving, true) {
-        Ok(s) => s,
+        Ok(s) => {
+            log(&format!("output at {rate} Hz, mode {:?}, burst {} frames, buffer {} frames", s.performance_mode(), s.frames_per_burst(), s.buffer_size_in_frames()));
+            s
+        }
         Err(e) => {
             log(&format!("AAudio PowerSaving failed at {rate} Hz ({e}); retrying standard mixer"));
             try_open(AudioPerformanceMode::None, true)?
@@ -2265,6 +2289,11 @@ fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
 impl Out {
     fn play(&self) -> Result<(), ndk::audio::AudioError> {
         self.s.request_start()
+    }
+
+    /// Times the output's callback came too late and the device played a gap (counted by AAudio).
+    fn xruns(&self) -> u64 {
+        self.s.x_run_count().max(0) as u64
     }
 
     /// Frames taken but not yet played (only offloaded outputs hold enough to matter).
@@ -2285,6 +2314,10 @@ impl Out {
     }
 
     fn unheard(&self) -> u64 {
+        0
+    }
+
+    fn xruns(&self) -> u64 {
         0
     }
 
