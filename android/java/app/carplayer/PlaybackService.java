@@ -843,11 +843,8 @@ public class PlaybackService extends MediaBrowserService {
             }
             return tabs;
         }
-        List<MediaItem> items = rawBrowse(node);
-        // a song list starts with Shuffle: one tap plays it all without scrolling (Android Auto caps scrolling while driving)
-        long songs = items.stream().filter(it -> it.getMediaId().indexOf('\u001e') >= 0).count();
-        if (songs > 1) items.add(0, item("shuffle\u001f" + node, "Shuffle", songs + " songs", MediaItem.FLAG_PLAYABLE));
-        return items;
+        // a song list's Shuffle item (all of its songs, with the full count) comes from Native.browse
+        return rawBrowse(node);
     }
 
     private static final java.util.Map<String, String> PAGE_TITLES = java.util.Map.of(

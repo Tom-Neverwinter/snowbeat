@@ -8,7 +8,7 @@
 //! and (play only) `voice␟<focus>␟<artist>␟<album>␟<title>␟<genre>␟<text>` from Android's voice search.
 //! A track's id is `<node>␞<path>`: playing it queues that node's tracks from that one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2472,6 +2472,68 @@ impl Library {
         mix.truncate(99);
         let paths: Vec<PathBuf> = std::iter::once(seed.to_string()).chain(mix).map(PathBuf::from).collect();
         Ok(Some(Play { paths, index: 0, shuffle: false, album: false }))
+    }
+
+    /// The `n` songs of a long list that fit best with what is playing and what played lately, best first; in the
+    /// holiday window holiday and other songs take turns (half and half while both last). Other items stay in front. Android Auto takes a list in one binder
+    /// message (about 1 MB, a few thousand songs).
+    pub fn car_picks(&self, items: Vec<Item>, current_path: &str, n: usize, now: i64) -> Result<Vec<Item>, String> {
+        let (mut songs, mut out): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| i.id.contains(TRACK));
+        if songs.len() <= n {
+            out.extend(songs);
+            return Ok(out);
+        }
+        let tags: HashMap<String, (String, String, bool)> = {
+            let mut q = self
+                .db
+                .prepare(&format!(
+                    "SELECT t.path, {WHO}, lower(t.genre), CASE WHEN COALESCE(s.holiday_override, 0) = 1 THEN 1
+                         WHEN COALESCE(s.holiday_override, 0) = -1 THEN 0 ELSE t.auto_holiday END
+                     FROM tracks t LEFT JOIN stats s ON s.path = t.path"
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? == 1)))).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let season = is_holiday_window(now);
+        let liked: HashSet<String> = {
+            let mut q = self.db.prepare("SELECT path FROM stats WHERE likes > 0").map_err(|e| e.to_string())?;
+            let rows = q.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let recent: Vec<String> = {
+            let mut q = self.db.prepare("SELECT path FROM plays_log ORDER BY at DESC LIMIT 50").map_err(|e| e.to_string())?;
+            let rows = q.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let (cur_who, cur_genre, _) = tags.get(current_path).cloned().unwrap_or_default();
+        let recent_who: HashSet<&str> = recent.iter().filter_map(|p| tags.get(p)).map(|t| t.0.as_str()).filter(|w| !w.is_empty()).collect();
+        let recent_genre: HashSet<&str> = recent.iter().filter_map(|p| tags.get(p)).map(|t| t.1.as_str()).filter(|g| !g.is_empty()).collect();
+        let score = |i: &Item| {
+            let path = i.id.split_once(TRACK).map_or("", |x| x.1);
+            let (who, genre) = tags.get(path).map(|t| (t.0.as_str(), t.1.as_str())).unwrap_or_default();
+            let hit = |a: &str, b: &str| !a.is_empty() && a == b;
+            4 * u32::from(hit(who, &cur_who)) + 2 * u32::from(hit(genre, &cur_genre))
+                + u32::from(recent_who.contains(who)) + u32::from(recent_genre.contains(genre)) + u32::from(liked.contains(path))
+        };
+        // a stable sort: equal scores keep the list's own order
+        songs.sort_by_cached_key(|i| std::cmp::Reverse(score(i)));
+        if season {
+            let is_hol = |i: &Item| i.id.split_once(TRACK).and_then(|x| tags.get(x.1)).is_some_and(|t| t.2);
+            let (hol, other): (Vec<Item>, Vec<Item>) = songs.into_iter().partition(is_hol);
+            let (mut hol, mut other) = (hol.into_iter(), other.into_iter());
+            songs = Vec::with_capacity(n);
+            while songs.len() < n {
+                let (a, b) = (hol.next(), other.next());
+                if a.is_none() && b.is_none() {
+                    break;
+                }
+                songs.extend(a.into_iter().chain(b));
+            }
+        }
+        songs.truncate(n);
+        out.extend(songs);
+        Ok(out)
     }
 
     /// Album shuffle: the rotation's albums in random order, each one's songs in album order.

@@ -82,6 +82,9 @@ mod jni_glue {
         core().trigger_scan();
     }
 
+    /// The most songs a car list shows: Android Auto takes a list in one binder message (about 1 MB).
+    const CAR_SONGS: usize = 100;
+
     /// `String browse(String parent)`: SQLite browse children for Android Auto (`"root"` maps to `""`).
     /// When browsing `"root"` while a song is playing, pins the playing track's Album, Artist, and Folder at the top.
     /// One item per line: `id \t title \t subtitle \t playable(1|0)`.
@@ -96,7 +99,20 @@ mod jni_glue {
             let node = if p == "root" { "" } else { p.as_str() };
             let cur_path = core().engine.status().path;
             let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-            let lines = match core().open_lib().and_then(|l| l.children_with_current(node, &cur_path)) {
+            let lines = match core().open_lib().and_then(|l| {
+                let mut items = l.children_with_current(node, &cur_path)?;
+                // a song list starts with Shuffle (all of them, one tap, no scrolling while driving); past
+                // CAR_SONGS it lists only the songs that fit best with what is playing and played lately
+                let songs = items.iter().filter(|i| i.id.contains(player_core::library::TRACK)).count();
+                if songs > CAR_SONGS {
+                    items = l.car_picks(items, &cur_path, CAR_SONGS, player_core::library::now_unix())?;
+                }
+                if songs > 1 {
+                    let id = format!("shuffle{}{p}", player_core::library::SEP);
+                    items.insert(0, player_core::library::Item { id, title: "Shuffle".into(), subtitle: format!("{songs} songs"), playable: true });
+                }
+                Ok(items)
+            }) {
                 Ok(items) => items
                     .into_iter()
                     .map(|i| format!("{}\t{}\t{}\t{}", i.id, clean(&i.title), clean(&i.subtitle), u8::from(i.playable)))

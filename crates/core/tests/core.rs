@@ -499,6 +499,28 @@ fn library_sqlite_ratings_cooldowns_and_seasonal_rules() {
     assert_eq!(st.likes, 1);
     assert_eq!(lib.tracks_at("keepers", jul_15_2026).unwrap().len(), 1);
 
+    // Android Auto's long song lists: capped, other items kept, a liked song ranks first
+    let songs = lib.children("all").unwrap();
+    assert_eq!(songs.len(), 3);
+    assert_eq!(lib.car_picks(songs.clone(), "", 3, jul_15_2026).unwrap().len(), 3);
+    let mut with_dir = vec![player_core::library::Item { id: "artists".into(), title: "Artists".into(), subtitle: String::new(), playable: false }];
+    with_dir.extend(songs);
+    let picks = lib.car_picks(with_dir.clone(), "", 1, jul_15_2026).unwrap();
+    assert_eq!(picks.len(), 2);
+    assert_eq!(picks[0].id, "artists");
+    assert!(picks[1].id.ends_with(&path_c), "{}", picks[1].id);
+    // in December holiday and other songs take turns, holiday first; in July only the score counts
+    let hol_ids: Vec<String> = with_dir.iter().map(|i| i.id.clone()).filter(|id| id.contains('\u{1e}') && !id.ends_with(&path_c)).collect();
+    for id in &hol_ids {
+        lib.set_holiday_override(id.split_once('\u{1e}').unwrap().1, Some(true), false).unwrap();
+    }
+    let dec = lib.car_picks(with_dir.clone(), "", 2, dec_8_2026).unwrap();
+    assert!(dec.len() == 3 && hol_ids.contains(&dec[1].id) && dec[2].id.ends_with(&path_c), "{dec:?}");
+    assert!(lib.car_picks(with_dir, "", 1, jul_15_2026).unwrap()[1].id.ends_with(&path_c));
+    for id in &hol_ids {
+        lib.set_holiday_override(id.split_once('\u{1e}').unwrap().1, None, false).unwrap();
+    }
+
     // 3 dislikes -> 30d cooldown -> 90d cooldown -> Review list
     let all = lib.tracks_at("all", jul_15_2026).unwrap();
     let path_a = all.iter().find(|t| t.1 == "Tone A").unwrap().0.clone();
