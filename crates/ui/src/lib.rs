@@ -9,6 +9,9 @@ mod viz;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// A tag-write batch is running or waiting for Android's permission (see `CoreContext::write_tags`).
+static TAG_WRITE_BUSY: AtomicBool = AtomicBool::new(false);
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -606,8 +609,14 @@ impl CoreContext {
     /// are staged in the app's cache and Android asks the user to allow the change (the result comes back through
     /// [`Self::files_written`]).
     pub fn write_tags(self: &Arc<Self>, jobs: Vec<(PathBuf, player_core::tagwrite::TagEdit)>) {
+        // one batch at a time: each stages its files as 0.bin, 1.bin… in the same folder, so a second batch would
+        // overwrite the first's and Android would copy one song's bytes into another (cleared in files_written)
+        if TAG_WRITE_BUSY.swap(true, Ordering::AcqRel) {
+            self.notify("Still saving tags; try again when that's done");
+            return;
+        }
         let me = Arc::clone(self);
-        let _ = std::thread::Builder::new().name("tag-write".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("tag-write".into()).spawn(move || {
             let stage = me.db_path.with_file_name("tagwrite");
             let (mut direct, mut staged, mut failed) = (0, Vec::new(), Vec::new());
             for (path, edit) in jobs {
@@ -645,6 +654,9 @@ impl CoreContext {
             }
             me.files_written(direct);
         });
+        if spawned.is_err() {
+            TAG_WRITE_BUSY.store(false, Ordering::Release);
+        }
     }
 
     /// Writes star ratings into the files whose tags don't have them yet (FLAC and MP3), as one batch.
@@ -671,6 +683,7 @@ impl CoreContext {
     /// `n` files got their new tags (0: refused or failed).
     pub fn files_written(self: &Arc<Self>, n: usize) {
         let _ = std::fs::remove_dir_all(self.db_path.with_file_name("tagwrite"));
+        TAG_WRITE_BUSY.store(false, Ordering::Release);
         self.notify(match n {
             0 => "No tags were saved".to_string(),
             1 => "Saved the tags".to_string(),
