@@ -182,7 +182,14 @@ fn dlna_list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
                 let mime_ext = res.attribute("protocolInfo").and_then(|p| p.split(':').nth(2)).and_then(ext_for_mime);
                 let Some(ext) = path_ext.filter(|e| wanted(&format!("x.{e}"))).or(mime_ext.map(String::from)) else { continue };
                 let size = res.attribute("size").and_then(|v| v.parse().ok()).unwrap_or(0);
-                out.push(Entry { name: format!("{}.{ext}", safe_name(&title)), dir: false, id: url, size });
+                // two tracks called "Intro" would be copied to one file, the second over the first
+                let base = safe_name(&title);
+                let taken = |n: &str| out.iter().any(|e: &Entry| !e.dir && e.name.eq_ignore_ascii_case(n));
+                let name = std::iter::once(format!("{base}.{ext}"))
+                    .chain((2..).map(|k| format!("{base} ({k}).{ext}")))
+                    .find(|n| !taken(n))
+                    .unwrap();
+                out.push(Entry { name, dir: false, id: url, size });
             }
         }
         start += returned;
