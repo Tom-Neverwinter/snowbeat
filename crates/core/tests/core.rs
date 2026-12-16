@@ -2561,3 +2561,95 @@ fn home_assistant_gets_the_entity_and_gives_the_holiday_switch() {
     let body = seen[0].split("\r\n\r\n").nth(1).unwrap();
     assert!(body.contains(r#""state":"playing""#) && body.contains(r#""media_title":"Snow \"Day\"""#) && body.contains(r#""media_position":61,"media_duration":200"#), "{body}");
 }
+
+/// A tone `secs` long at `hz`, written as FLAC in the temp folder (its title is the file name).
+fn tone(name: &str, secs: usize, hz: f32) -> PathBuf {
+    use player_core::decode::Tags;
+    use player_core::encode::{EncodeFormat, encode_pcm};
+    let p = std::env::temp_dir().join(format!("snowbeat-{name}-{}.flac", std::process::id()));
+    let pcm: Vec<f32> = (0..secs * 44_100).flat_map(|i| [(i as f32 * hz / 44_100.0 * std::f32::consts::TAU).sin() * 0.1; 2]).collect();
+    encode_pcm(&pcm, 44_100, &Tags::default(), &p, EncodeFormat::Flac).unwrap();
+    p
+}
+
+#[test]
+#[ignore = "needs an audio output device; run with --ignored"]
+fn engine_play_next_in_a_songs_last_second_still_plays_next() {
+    let (a, b, x) = (tone("chain-a", 3, 300.0), tone("chain-b", 3, 400.0), tone("chain-x", 3, 500.0));
+    let e = Engine::new();
+    e.send(Cmd::Queue(vec![a.clone(), b.clone()], 0));
+    // into A's last second, where B is already decoding
+    while e.status().pos_ms < 2_300 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    e.send(Cmd::Enqueue { path: x.clone(), play_next: true });
+    let mut heard = vec![a.clone()];
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(9) && e.status().state == State::Playing {
+        let p = PathBuf::from(e.status().path);
+        if heard.last() != Some(&p) {
+            heard.push(p);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(heard, [a.clone(), x.clone(), b.clone()], "X right after A, B once");
+    for f in [a, b, x] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+#[ignore = "needs an audio output device; run with --ignored"]
+fn engine_stop_then_play_resumes_where_it_stopped() {
+    let song = tone("stop-resume", 8, 440.0);
+    let e = Engine::new();
+    e.send(Cmd::Queue(vec![song.clone()], 0));
+    std::thread::sleep(Duration::from_millis(400));
+    e.send(Cmd::Pause);
+    std::thread::sleep(Duration::from_millis(400));
+    e.send(Cmd::Play);
+    std::thread::sleep(Duration::from_millis(1500));
+    e.send(Cmd::Stop);
+    std::thread::sleep(Duration::from_millis(400));
+    let stopped_at = e.status().pos_ms;
+    assert!(stopped_at > 1_200, "{stopped_at}");
+    e.send(Cmd::Play);
+    std::thread::sleep(Duration::from_millis(200));
+    let p = e.status().pos_ms;
+    // before, Play went back to where the pause had been (~0.4 s)
+    assert!(p >= stopped_at && p < stopped_at + 600, "stopped at {stopped_at}, resumed at {p}");
+    e.send(Cmd::Stop);
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::fs::remove_file(song);
+}
+
+#[test]
+#[ignore = "needs an audio output device; run with --ignored"]
+fn engine_removing_the_current_song_while_stopped_or_last() {
+    let (a, b) = (tone("rm-a", 3, 300.0), tone("rm-b", 3, 400.0));
+    let e = Engine::new();
+    e.send(Cmd::Queue(vec![a.clone(), b.clone()], 1));
+    std::thread::sleep(Duration::from_millis(400));
+    // the last song, playing: the queue ends (it replayed the one before)
+    e.send(Cmd::RemoveAt(1));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(e.status().state, State::Stopped);
+    // stopped: removing the current song leaves the next one ready from its start
+    e.send(Cmd::Queue(vec![a.clone(), b.clone()], 0));
+    std::thread::sleep(Duration::from_millis(400));
+    e.send(Cmd::Stop);
+    std::thread::sleep(Duration::from_millis(300));
+    e.send(Cmd::RemoveAt(0));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(e.status().state, State::Stopped, "removing doesn't start music");
+    e.send(Cmd::Play);
+    std::thread::sleep(Duration::from_millis(300));
+    let s = e.status();
+    assert_eq!((s.state, PathBuf::from(&s.path)), (State::Playing, b.clone()));
+    assert!(s.pos_ms < 600, "from its start: {}", s.pos_ms);
+    e.send(Cmd::Stop);
+    std::thread::sleep(Duration::from_millis(300));
+    for f in [a, b] {
+        let _ = std::fs::remove_file(f);
+    }
+}

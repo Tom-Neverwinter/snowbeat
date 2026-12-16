@@ -778,9 +778,9 @@ impl Run {
 
     fn refresh_cur_gain(&mut self) {
         if let Some(d) = &mut self.dec
-            && let Some(p) = self.queue.get(self.index)
+            && let Some(p) = self.queue.get(self.dec_index)
         {
-            // the song's volume note may have changed since it opened
+            // the song's volume note may have changed since it opened (the decoder may already be on the next song)
             d.gain_note = crate::decode::GAIN_NOTES.lock().unwrap().get(p).copied().unwrap_or_default();
             if self.dec_index == self.index {
                 self.sh.status.lock().unwrap().song_speed = d.gain_note.speed;
@@ -988,9 +988,11 @@ impl Run {
             }
             Cmd::RemoveAt(i) => {
                 if i < self.queue.len() {
+                    if i <= self.dec_index && self.state != State::Stopped {
+                        self.unchain();
+                    }
                     self.queue.remove(i);
                     self.play_next_at = None;
-                    self.next.clear();
                     if self.queue.is_empty() {
                         self.sync_queue_mirror();
                         self.stop(String::new());
@@ -999,10 +1001,16 @@ impl Run {
                         self.dec_index = self.dec_index.saturating_sub(1);
                         self.sync_queue_mirror();
                     } else if i == self.index {
-                        let next_i = self.index.min(self.queue.len() - 1);
                         self.sync_queue_mirror();
-                        if self.state != State::Stopped {
-                            self.start(next_i);
+                        let wrap = i >= self.queue.len() && self.repeat == Repeat::All;
+                        if self.state == State::Playing {
+                            // the song after it; past the end that stops the queue (it replayed the one before)
+                            self.start(if wrap { 0 } else { i });
+                        } else {
+                            // stopped or paused: stay quiet, with the song after it (or the last) up from its start
+                            self.index = if wrap { 0 } else { i.min(self.queue.len() - 1) };
+                            self.dec_index = self.index;
+                            self.stop_at_end(String::new());
                         }
                     } else {
                         self.sync_queue_mirror();
@@ -1032,6 +1040,9 @@ impl Run {
                 }
             }
             Cmd::Enqueue { path, play_next } => {
+                if (play_next || self.queue.contains(&path)) && self.state != State::Stopped {
+                    self.unchain();
+                }
                 // no duplicates: a song already queued moves instead; the playing one stays put
                 if let Some(j) = self.queue.iter().position(|q| *q == path) {
                     if j == self.index && self.state != State::Stopped {
@@ -1045,7 +1056,6 @@ impl Run {
                     if let Some((at, p)) = self.play_next_at {
                         self.play_next_at = (at == self.index && j >= self.index).then_some((at, if j < p { p - 1 } else { p }));
                     }
-                    self.next.clear();
                 }
                 let was_empty = self.queue.is_empty();
                 if play_next && !was_empty {
@@ -1056,7 +1066,6 @@ impl Run {
                     .min(self.queue.len());
                     self.queue.insert(pos, path);
                     self.play_next_at = Some((self.index, pos + 1));
-                    self.next.clear();
                 } else {
                     self.queue.push(path);
                 }
@@ -1069,11 +1078,11 @@ impl Run {
                 if !self.queue.is_empty() {
                     if self.queue.len() > 1 {
                         if self.state != State::Stopped && self.index < self.queue.len() {
+                            self.unchain();
                             self.queue.swap(0, self.index);
                             crate::shuffle(&mut self.queue[1..]);
                             self.index = 0;
                             self.dec_index = 0;
-                            self.next.clear();
                         } else {
                             crate::shuffle(&mut self.queue);
                             self.index = 0;
@@ -1088,7 +1097,9 @@ impl Run {
             }
             Cmd::SetRepeat(r) => {
                 self.repeat = r;
-                self.next.clear();
+                if self.state != State::Stopped {
+                    self.unchain(); // "repeat one" in the last second repeats this song, not the next one
+                }
                 self.sync_settings_status();
             }
             Cmd::SetReplayGain(on) => {
@@ -1136,8 +1147,8 @@ impl Run {
             }
             Cmd::SetGapless(on) => {
                 self.gapless = on;
-                if !on {
-                    self.next.clear();
+                if !on && self.state != State::Stopped {
+                    self.unchain();
                 }
                 self.sync_settings_status();
             }
@@ -1328,9 +1339,27 @@ impl Run {
                 self.skip_to(n);
                 self.song_started();
             }
-            None => self.stop(String::new()),
+            None => self.stop_at_end(String::new()),
         }
         None
+    }
+
+    /// In the last second or so of a song the next one is already decoding (gapless or crossfade), with its
+    /// index fixed. Before a queue change that could move it, this drops that and reopens the current song where
+    /// it is, so the change takes effect; without it, the next song played under this one's title, or twice.
+    fn unchain(&mut self) {
+        if !self.next.is_empty() || self.dec_index != self.index {
+            let at = snapshot(&self.sh).pos_ms;
+            self.next.clear();
+            self.seek(at);
+        }
+    }
+
+    /// Stops after the last song played to its end: Play starts it again from the top, not at its end.
+    fn stop_at_end(&mut self, err: String) {
+        self.stop(err);
+        let mut s = self.sh.status.lock().unwrap();
+        (s.base_ms, s.pos_ms) = (0, 0);
     }
 
     /// Plays queue entry `i`, skipping forward past files that will not open; stops past the end.
@@ -1397,7 +1426,7 @@ impl Run {
         let d = loop {
             let Some(p) = self.queue.get(i) else {
                 self.index = self.queue.len().saturating_sub(1).min(i);
-                return self.stop(err);
+                return self.stop_at_end(err);
             };
             match Decoder::open(p) {
                 Ok(d) => break d,
@@ -1576,7 +1605,7 @@ impl Run {
                 self.song_started();
             } else {
                 let ran_out = !self.stop_after_current;
-                self.stop(String::new());
+                self.stop_at_end(String::new());
                 if ran_out {
                     let mut s = self.sh.status.lock().unwrap();
                     s.queue_ended += 1;
@@ -1952,6 +1981,8 @@ impl Run {
             }
             let mut s = self.sh.status.lock().unwrap();
             s.start = played_now;
+            // the output may have reopened at the song's own rate: the position is counted in its frames
+            s.rate = self.out.as_ref().map_or(s.rate, |o| o.rate);
             s.base_ms = ms;
             s.pos_ms = ms;
             s.seq += 1;
@@ -1975,6 +2006,8 @@ impl Run {
     /// Releases the output (nothing holds the audio device while stopped); the queue and index stay for Play.
     fn stop(&mut self, err: String) {
         log(&format!("stop {err}"));
+        // Play resumes from here (Android Auto stops when the car turns off); before, it went back to the last seek
+        let at = if self.state == State::Stopped { self.sh.status.lock().unwrap().base_ms } else { snapshot(&self.sh).pos_ms };
         self.resume_at = None;
         self.stop_after_current = false; // the sleep timer's "end of track" is used up
         self.stop_after_songs = 0;
@@ -1992,6 +2025,7 @@ impl Run {
         s.stop_after_songs = 0;
         s.index = self.index;
         s.queue_len = self.queue.len();
+        (s.base_ms, s.pos_ms) = (at, at);
         if !err.is_empty() {
             s.error = err;
         }
