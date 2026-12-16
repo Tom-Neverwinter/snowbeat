@@ -10,6 +10,12 @@ pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf"];
 /// Reads track references from an `.m3u`, `.m3u8`, `.pls`, or `.xspf` file and resolves each entry against
 /// `playlist_path.parent()` or `known_by_filename` (lowercased filename -> full library path).
 pub fn parse_playlist(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Vec<PathBuf> {
+    playlist_entries(playlist_path, known_by_filename).into_iter().filter_map(|(_, p)| p).collect()
+}
+
+/// Every entry of a playlist file as written, with the song it resolves to on this device (None: a stream URL,
+/// or a song that isn't here, say not copied from the PC yet).
+pub fn playlist_entries(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Vec<(String, Option<PathBuf>)> {
     let Ok(bytes) = std::fs::read(playlist_path) else {
         return Vec::new();
     };
@@ -27,20 +33,39 @@ pub fn parse_playlist(playlist_path: &Path, known_by_filename: &HashMap<String, 
     };
 
     let base_dir = playlist_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut out = Vec::with_capacity(raw_entries.len());
-    for raw in raw_entries {
-        if let Some(resolved) = resolve_entry(&raw, base_dir, known_by_filename) {
-            out.push(resolved);
-        }
-    }
-    out
+    raw_entries
+        .into_iter()
+        .map(|raw| {
+            let p = resolve_entry(&raw, base_dir, known_by_filename);
+            (raw, p)
+        })
+        .collect()
+}
+
+/// A line of a written `.m3u8`: a song, with its `#EXTINF` title, artist and length, or an entry kept as written.
+pub enum M3uLine {
+    Song(PathBuf, String, String, u64),
+    Raw(String),
 }
 
 /// Exports a list of track paths as an extended `.m3u8` UTF-8 playlist relative to `out_path.parent()` when possible.
 pub fn write_m3u8(out_path: &Path, tracks: &[(PathBuf, String, String, u64)]) -> Result<(), String> {
+    let lines: Vec<M3uLine> = tracks.iter().map(|(p, t, a, ms)| M3uLine::Song(p.clone(), t.clone(), a.clone(), *ms)).collect();
+    write_m3u8_lines(out_path, &lines)
+}
+
+pub fn write_m3u8_lines(out_path: &Path, lines: &[M3uLine]) -> Result<(), String> {
     let base = out_path.parent().unwrap_or_else(|| Path::new("."));
     let mut s = String::from("#EXTM3U\n");
-    for (path, title, artist, dur_ms) in tracks {
+    for line in lines {
+        let (path, title, artist, dur_ms) = match line {
+            M3uLine::Song(p, t, a, ms) => (p, t, a, ms),
+            M3uLine::Raw(raw) => {
+                s.push_str(raw);
+                s.push('\n');
+                continue;
+            }
+        };
         let secs = (*dur_ms / 1000) as i64;
         let label = if artist.is_empty() {
             title.clone()

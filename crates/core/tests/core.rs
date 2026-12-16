@@ -1935,6 +1935,16 @@ fn playlists_stay_in_step_with_their_m3u_file() {
     // and an edit in the app lands in the file
     lib.add_to_playlist(&pl, &m.join("two.flac")).unwrap();
     assert!(std::fs::read_to_string(&pl).unwrap().matches("two.flac").count() == 2);
+    // entries not on this device (a radio stream, a song not copied over yet) survive an edit in the app
+    std::fs::write(&pl, "#EXTM3U\none.flac\nhttp://radio.example/stream\nnot-copied-yet.flac\ntwo.flac\n").unwrap();
+    let mut songs = lib.playlist_paths(&pl).unwrap();
+    assert_eq!(songs.len(), 2);
+    songs.remove(0);
+    lib.save_playlist(&pl, &songs).unwrap();
+    lib.add_to_playlist(&pl, &m.join("one.flac")).unwrap();
+    let text = std::fs::read_to_string(&pl).unwrap();
+    assert!(text.contains("http://radio.example/stream") && text.contains("not-copied-yet.flac"), "{text}");
+    assert_eq!(titles(&lib), ["two", "one"]);
     drop(lib);
     std::fs::remove_dir_all(&root).ok();
 }

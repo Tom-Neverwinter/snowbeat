@@ -802,12 +802,14 @@ impl Library {
         Ok(self.resolve_playlist_tracks(pl)?.into_iter().map(|t| PathBuf::from(t.0)).collect())
     }
 
-    /// Writes a playlist file (`.m3u8` format) and lists it. Entries that no longer resolve to a file are dropped.
+    /// Writes a playlist file (`.m3u8` format) and lists it. `paths` replaces the songs it had on this device;
+    /// entries that aren't (stream URLs, songs not copied over yet) stay as written: the song slots of the old file
+    /// take `paths` in order, the rest keep their line, and any extra songs go at the end.
     pub fn save_playlist(&self, pl: &Path, paths: &[PathBuf]) -> Result<(), String> {
         if !is_editable_playlist(pl) {
             return Err("only .m3u and .m3u8 playlists can be edited".into());
         }
-        let rows: Vec<(PathBuf, String, String, u64)> = paths
+        let rows: Vec<crate::playlist::M3uLine> = paths
             .iter()
             .map(|p| {
                 let (title, artist, ms) = self
@@ -816,13 +818,19 @@ impl Library {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u64))
                     })
                     .unwrap_or_else(|_| (p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), String::new(), 0));
-                (p.clone(), title, artist, ms)
+                crate::playlist::M3uLine::Song(p.clone(), title, artist, ms)
             })
             .collect();
+        let mut songs = rows.into_iter();
+        let mut lines: Vec<crate::playlist::M3uLine> = crate::playlist::playlist_entries(pl, &self.by_filename()?)
+            .into_iter()
+            .filter_map(|(raw, p)| if p.is_some() { songs.next() } else { Some(crate::playlist::M3uLine::Raw(raw)) })
+            .collect();
+        lines.extend(songs);
         if let Some(parent) = pl.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        crate::playlist::write_m3u8(pl, &rows)?;
+        crate::playlist::write_m3u8_lines(pl, &lines)?;
         let name = pl.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         // mtime -1: the next scan sees a change and re-lists playlists from disk
         self.db
@@ -2545,6 +2553,19 @@ impl Library {
 
     pub fn count(&self) -> Result<i64, String> {
         self.db.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).map_err(|e| e.to_string())
+    }
+
+    /// Lowercased file name → library path: how a PC playlist's entries find their songs here.
+    fn by_filename(&self) -> Result<HashMap<String, String>, String> {
+        let mut q = self.db.prepare("SELECT path FROM tracks").map_err(|e| e.to_string())?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        let mut by_fname = HashMap::new();
+        for p in rows.flatten() {
+            if let Some(fname) = Path::new(&p).file_name().and_then(|n| n.to_str()) {
+                by_fname.entry(fname.to_ascii_lowercase()).or_insert_with(|| p.clone());
+            }
+        }
+        Ok(by_fname)
     }
 
     fn resolve_playlist_tracks(&self, playlist_path: &Path) -> Result<Vec<(String, String, String)>, String> {
