@@ -25,14 +25,15 @@ pub fn listens_json(items: &[Pending]) -> String {
     let payload: Vec<serde_json::Value> = items
         .iter()
         .take(100)
+        .filter(|t| sendable(t))
         .map(|t| {
             let mut meta = serde_json::json!({
-                "artist_name": t.artist,
-                "track_name": t.title,
+                "artist_name": clean(&t.artist),
+                "track_name": clean(&t.title),
                 "additional_info": {"media_player": "Snowbeat", "submission_client": "Snowbeat"},
             });
             if !t.album.is_empty() {
-                meta["release_name"] = t.album.clone().into();
+                meta["release_name"] = clean(&t.album).into();
             }
             if t.dur_s > 0 {
                 meta["additional_info"]["duration_ms"] = (t.dur_s * 1000).into();
@@ -44,8 +45,22 @@ pub fn listens_json(items: &[Pending]) -> String {
     serde_json::json!({"listen_type": kind, "payload": payload}).to_string()
 }
 
+/// A multi-value ID3 tag keeps its NUL separators, and ListenBrainz refuses a string holding one.
+fn clean(s: &str) -> String {
+    s.trim_matches('\0').replace('\0', "; ")
+}
+
+/// ListenBrainz refuses a whole batch over one play without an artist or title; such plays are left out (and
+/// still marked sent), or that batch would be retried forever with every later play stuck behind it.
+fn sendable(t: &Pending) -> bool {
+    !clean(&t.artist).trim().is_empty() && !clean(&t.title).trim().is_empty()
+}
+
 /// Sends plays as listens.
 pub fn submit(base: &str, token: &str, items: &[Pending]) -> Result<(), String> {
+    if !items.iter().take(100).any(sendable) {
+        return Ok(());
+    }
     let mut res = crate::net::agent()
         .post(&format!("{base}/1/submit-listens"))
         .header("Authorization", &format!("Token {token}"))
@@ -77,5 +92,14 @@ mod tests {
         let two: serde_json::Value = serde_json::from_str(&listens_json(&[p("", 0), p("", 0)])).unwrap();
         assert_eq!(two["listen_type"], "import");
         assert!(two["payload"][0]["track_metadata"].get("release_name").is_none());
+        // a multi-value artist's NULs become "; ", and a play with no artist is left out
+        let mut multi = p("", 0);
+        multi.artist = "A\0B\0".into();
+        let mut nameless = p("", 0);
+        nameless.artist = String::new();
+        let v: serde_json::Value = serde_json::from_str(&listens_json(&[multi, nameless.clone()])).unwrap();
+        assert_eq!(v["payload"].as_array().unwrap().len(), 1);
+        assert_eq!(v["payload"][0]["track_metadata"]["artist_name"], "A; B");
+        assert_eq!(submit("http://127.0.0.1:9", "t", &[nameless]), Ok(()), "nothing to send: no request");
     }
 }
