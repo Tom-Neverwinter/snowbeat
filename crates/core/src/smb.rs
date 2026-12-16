@@ -203,7 +203,8 @@ impl Smb {
             return Err(status_text(st));
         }
         let body = &r[64..];
-        Ok((body[64..80].try_into().unwrap(), u64_at(body, 48)))
+        let id = body.get(64..80).ok_or("SMB: short create answer")?;
+        Ok((id.try_into().unwrap(), u64_at(body, 48)))
     }
 
     fn close(&mut self, id: &[u8; 16]) {
@@ -292,7 +293,7 @@ impl Smb {
                 return Err(status_text(st));
             }
             let body = &r[64..];
-            let (off, len) = (body[2] as usize, u32_at(body, 4) as usize);
+            let (off, len) = (*body.get(2).ok_or("SMB: short read")? as usize, u32_at(body, 4) as usize);
             let data = r.get(off..off + len).ok_or("SMB: short read")?;
             if data.is_empty() {
                 break;

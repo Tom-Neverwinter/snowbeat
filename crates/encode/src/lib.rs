@@ -116,19 +116,20 @@ impl EncodeFormat {
     }
 }
 
-/// Suggests an output path inside `out_dir` preserving `src`'s filename stem and replacing the extension.
+/// An output path inside `out_dir`: `src`'s filename stem with the format's extension, or `stem (2)`, `(3)`…
+/// when that is taken (another album's `01 Intro`, or on storage that ignores case, the source itself).
 pub fn output_path_for(src: &Path, out_dir: &Path, fmt: EncodeFormat) -> PathBuf {
     let stem = src
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "track".into());
-    let candidate = out_dir.join(format!("{stem}.{}", fmt.extension()));
-    if candidate == src {
-        out_dir.join(format!("{stem}_converted.{}", fmt.extension()))
-    } else {
-        candidate
+    let ext = fmt.extension();
+    let candidate = out_dir.join(format!("{stem}.{ext}"));
+    if candidate != src && !candidate.exists() {
+        return candidate;
     }
+    (2..).map(|n| out_dir.join(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists()).unwrap()
 }
 
 /// Encodes interleaved stereo `f32` PCM (`[-1.0, 1.0]`) at `rate` Hz into `dst` atomically via a `.part` temp file.
@@ -189,9 +190,7 @@ pub fn encode_pcm_with_progress(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if dst.exists() {
-        let _ = std::fs::remove_file(dst);
-    }
+    // rename replaces dst itself; deleting it first would lose it if the rename then failed
     std::fs::rename(&tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     if let Some(cb) = progress {
         cb(1.0);
@@ -1643,4 +1642,22 @@ fn encode_tta(
         out.write_all(pkt).map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod output_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let dir = std::env::temp_dir().join("snowbeat-output-path");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fmt = EncodeFormat::Mp3 { kbps: 320 };
+        assert_eq!(output_path_for(Path::new("A/01 Intro.flac"), &dir, fmt), dir.join("01 Intro.mp3"));
+        std::fs::write(dir.join("01 Intro.mp3"), b"x").unwrap();
+        assert_eq!(output_path_for(Path::new("B/01 Intro.flac"), &dir, fmt), dir.join("01 Intro (2).mp3"));
+        // converting a file in the output folder to its own format never writes over it
+        assert_eq!(output_path_for(&dir.join("01 Intro.mp3"), &dir, fmt), dir.join("01 Intro (2).mp3"));
+    }
 }

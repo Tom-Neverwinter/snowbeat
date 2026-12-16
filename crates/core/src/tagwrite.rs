@@ -99,8 +99,8 @@ fn rewrite_flac(data: &[u8], edit: &TagEdit) -> Result<Vec<u8>, String> {
     let mut pos = 4;
     let mut blocks: Vec<(u8, &[u8])> = Vec::new();
     loop {
-        let h = *data.get(pos).ok_or("FLAC metadata is cut short")?;
-        let len = u32::from_be_bytes([0, *data.get(pos + 1).ok_or("cut short")?, data[pos + 2], data[pos + 3]]) as usize;
+        let hdr = data.get(pos..pos + 4).ok_or("FLAC metadata is cut short")?;
+        let (h, len) = (hdr[0], u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]) as usize);
         let body = data.get(pos + 4..pos + 4 + len).ok_or("FLAC metadata is cut short")?;
         blocks.push((h & 0x7f, body));
         pos += 4 + len;
@@ -278,6 +278,22 @@ fn rewrite_mp3(data: &[u8], edit: &TagEdit) -> Result<Vec<u8>, String> {
     out.extend([if v4 { 4 } else { 3 }, 0, 0]);
     out.extend(to_syncsafe(body.len()));
     out.extend(body);
-    out.extend(&data[audio_at..]);
+    out.extend(data.get(audio_at..).ok_or("the ID3 tag is cut short")?);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_off_files_are_refused_not_a_crash() {
+        let edit = TagEdit { text: vec![(Field::Title, "x".into())], ..Default::default() };
+        // FLAC cut inside a metadata block header
+        assert!(rewrite_flac(b"fLaC\x00\x00", &edit).is_err());
+        // ID3v2.4 with the footer flag, ending right at the tag
+        let mut mp3 = b"ID3\x04\x00\x10\x00\x00\x00\x00".to_vec();
+        mp3.truncate(10);
+        assert!(rewrite_mp3(&mp3, &edit).is_err());
+    }
 }
