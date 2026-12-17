@@ -348,7 +348,7 @@ mod jni_glue {
         .resolve::<ThrowRuntimeExAndDefault>()
     }
 
-    /// `void textPicked(String kind, String name, String text)`: a text file the user picked (kind "peq": AutoEQ).
+    /// `void textPicked(String kind, String name, String text)`: a text file the user picked (kind "peq": AutoEQ or REW).
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_carplayer_Native_textPicked<'a>(
         mut env: EnvUnowned<'a>,

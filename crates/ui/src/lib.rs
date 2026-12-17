@@ -517,9 +517,17 @@ impl CoreContext {
     /// format line): re-picks the EQ if that output has a preset.
     pub fn set_output(&self, kind_desc: &str) {
         let (kind, desc) = kind_desc.split_once('|').unwrap_or((kind_desc, ""));
+        let before = self.peq_key();
         *self.output_desc.lock().unwrap() = desc.to_string();
         self.bump_rev();
         *player_core::library::OUTPUT.lock().unwrap() = kind.to_string();
+        // only on a real device change: rebuilding the filters resets their state, and codec reports repeat
+        if self.peq_key() != before
+            && let Ok(lib) = self.open_lib()
+        {
+            let v = lib.get_setting(&self.peq_key()).or_else(|| lib.get_setting("peq")).unwrap_or_default();
+            self.engine.set_parametric(v.split_once('\n').and_then(|(n, t)| player_core::dsp::ParametricEq::parse(n, t)));
+        }
         let path = self.engine.status().path;
         if !path.is_empty() && !self.car_profile_active.load(Ordering::Relaxed)
             && let Ok(lib) = self.open_lib()
@@ -562,19 +570,39 @@ impl CoreContext {
         self.repaint();
     }
 
+    /// The output device in use, by name ("Corolla", "Space A40", "Phone speaker"); empty if not known.
+    pub fn output_name(&self) -> String {
+        self.output_desc.lock().unwrap().split(" · ").next().unwrap_or_default().to_string()
+    }
+
+    /// The setting holding this device's correction ("peq:bt:Corolla"), or "peq" (every device) when not known.
+    fn peq_key(&self) -> String {
+        let kind = player_core::library::OUTPUT.lock().unwrap().clone();
+        if kind.is_empty() { "peq".into() } else { format!("peq:{kind}:{}", self.output_name()) }
+    }
+
+    /// Turns the correction off for the output in use (other devices keep theirs).
+    pub fn clear_parametric(&self) {
+        if let Ok(lib) = self.open_lib() {
+            let _ = lib.set_setting(&self.peq_key(), "");
+        }
+        self.engine.set_parametric(None);
+    }
+
+    /// An AutoEQ (headphones) or REW (room/car measurement) Equalizer APO file, kept for the output in use.
     pub fn load_parametric(&self, file_name: &str, text: &str) {
         let name = file_name.trim_end_matches(".txt").trim_end_matches("ParametricEQ").trim_end_matches([' ', '-', '_']);
-        let name = if name.is_empty() { "Headphone correction" } else { name };
+        let name = if name.is_empty() { "Sound correction" } else { name };
         match player_core::dsp::ParametricEq::parse(name, text) {
             Some(p) => {
                 let msg = format!("{name}: {} filters, preamp {:+.1} dB", p.filters.len(), p.preamp);
                 if let Ok(lib) = self.open_lib() {
-                    let _ = lib.set_setting("peq", &format!("{name}\n{text}"));
+                    let _ = lib.set_setting(&self.peq_key(), &format!("{name}\n{text}"));
                 }
                 self.engine.set_parametric(Some(p));
                 self.notify(msg);
             }
-            None => self.notify(format!("{file_name} has no parametric EQ filters (use AutoEQ's ParametricEQ.txt)")),
+            None => self.notify(format!("{file_name} has no parametric EQ filters (use AutoEQ's ParametricEQ.txt or REW's Equalizer APO export)")),
         }
     }
 
@@ -6827,11 +6855,16 @@ impl PlayerApp {
                 }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Headphone correction:").size(13.0).color(p.text_secondary));
+                    let dev = self.core.output_name();
+                    let label = if dev.is_empty() { "Sound correction:".to_string() } else { format!("Sound correction for {dev}:") };
+                    ui.label(RichText::new(label).size(13.0).color(p.text_secondary));
                     ui.label(self.core.engine.parametric_name().unwrap_or_else(|| "Off".into()));
                     if ui
-                        .small_button("Load AutoEQ file…")
-                        .on_hover_text("ParametricEQ.txt for your headphones, from autoeq.app (Equalizer APO format)")
+                        .small_button("Load file…")
+                        .on_hover_text(
+                            "Equalizer APO filters, kept for this output and used whenever it connects: ParametricEQ.txt for \
+                             headphones from autoeq.app, or a room/car measured with REW (Room EQ Wizard) and a mic",
+                        )
                         .clicked()
                         && !self.core.platform_call("pickText", "peq".into())
                     {
@@ -6843,8 +6876,7 @@ impl PlayerApp {
                         }
                     }
                     if self.core.engine.parametric_name().is_some() && ui.small_button("Off").clicked() {
-                        self.core.engine.set_parametric(None);
-                        self.save_setting("peq", "");
+                        self.core.clear_parametric();
                     }
                 });
                 let mut custom = self.core.engine.custom_bands();
@@ -8594,6 +8626,19 @@ mod import_tests {
         core.load_parametric("Sennheiser HD 600 ParametricEQ.txt", "Preamp: -3 dB\nFilter 1: ON PK Fc 100 Hz Gain 2 dB Q 1.0\n");
         assert_eq!(core.engine.parametric_name().as_deref(), Some("Sennheiser HD 600"));
         assert!(core.open_lib().unwrap().get_setting("peq").unwrap().starts_with("Sennheiser HD 600\nPreamp"));
+        // a car tuned with REW is kept for its own Bluetooth device; others fall back to the one above
+        core.set_output("bt|Corolla · AAC");
+        assert_eq!(core.engine.parametric_name().as_deref(), Some("Sennheiser HD 600"), "no car file yet: the usual one");
+        core.load_parametric("Corolla.txt", "Filter 1: ON PK Fc 63.0 Hz Gain -5.0 dB Q 4.00\n");
+        core.set_output("bt|Space A40 · LDAC");
+        assert_eq!(core.engine.parametric_name().as_deref(), Some("Sennheiser HD 600"));
+        core.clear_parametric();
+        assert_eq!(core.engine.parametric_name(), None, "off for the earbuds only");
+        core.set_output("bt|Corolla · SBC");
+        assert_eq!(core.engine.parametric_name().as_deref(), Some("Corolla"));
+        core.set_output("bt|Space A40 · LDAC");
+        assert_eq!(core.engine.parametric_name(), None);
+        player_core::library::OUTPUT.lock().unwrap().clear();
         drop(core);
         let _ = std::fs::remove_dir_all(&root);
     }
