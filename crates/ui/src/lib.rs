@@ -2161,8 +2161,8 @@ impl PlayerApp {
         }
         let mut sub_on = self.ensure_lib().and_then(|l| l.get_setting("share_subsonic")).is_some_and(|v| v == "1");
         if ui
-            .checkbox(&mut sub_on, "Subsonic / Navidrome servers")
-            .on_hover_text("Your own music server (Navidrome, Airsonic, Gonic, any OpenSubsonic server): its address, user and password; browse artists and albums and copy them here")
+            .checkbox(&mut sub_on, "Music servers: Subsonic / Navidrome / Jellyfin")
+            .on_hover_text("Your own music server (Navidrome, Airsonic, Gonic, any OpenSubsonic server, or Jellyfin): its address, user and password; browse artists and albums and copy them here")
             .changed()
         {
             self.save_setting("share_subsonic", if sub_on { "1" } else { "0" });
@@ -2182,8 +2182,10 @@ impl PlayerApp {
                 let url = if smb { format!("smb://{}", &url[6..]) } else { url.clone() };
                 spawn(open(Server { name: url.clone(), kind, url, user: user.clone(), password: pass.clone() }, Vec::new()));
             }
-            if sub_on && ui.add_enabled(!busy && url.starts_with("http"), egui::Button::new("Open as Subsonic")).clicked() {
-                spawn(open(Server { name: url.clone(), kind: Kind::Subsonic, url: url.clone(), user: user.clone(), password: pass.clone() }, Vec::new()));
+            for (label, kind) in [("Open as Subsonic", Kind::Subsonic), ("Open as Jellyfin", Kind::Jellyfin)] {
+                if sub_on && ui.add_enabled(!busy && url.starts_with("http"), egui::Button::new(label)).clicked() {
+                    spawn(open(Server { name: url.clone(), kind, url: url.clone(), user: user.clone(), password: pass.clone() }, Vec::new()));
+                }
             }
         });
         let (server, path, entries, copying, status) = {

@@ -18,6 +18,8 @@ pub enum Kind {
     Smb,
     /// An OpenSubsonic server (Navidrome, Airsonic, Gonic…): its base address.
     Subsonic,
+    /// A Jellyfin server: its base address.
+    Jellyfin,
 }
 
 #[derive(Clone, Debug)]
@@ -50,8 +52,8 @@ fn wanted(name: &str) -> bool {
 }
 
 fn auth_header(s: &Server) -> Option<String> {
-    // Subsonic signs each request in its query instead
-    (s.kind != Kind::Subsonic && (!s.user.is_empty() || !s.password.is_empty())).then(|| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", s.user, s.password))))
+    // Subsonic signs each request in its query instead, Jellyfin sends a token from its own login
+    (!matches!(s.kind, Kind::Subsonic | Kind::Jellyfin) && (!s.user.is_empty() || !s.password.is_empty())).then(|| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", s.user, s.password))))
 }
 
 fn request(s: &Server, method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> Result<crate::net::Response, String> {
@@ -116,6 +118,7 @@ pub fn list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
         Kind::Dlna => dlna_list(s, if id.is_empty() { "0" } else { id })?,
         Kind::Smb => smb_list(s, if id.is_empty() { &s.url } else { id })?,
         Kind::Subsonic => sub_list(s, id)?,
+        Kind::Jellyfin => jf_list(s, id)?,
     };
     v.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(v)
@@ -301,6 +304,79 @@ fn sub_list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
     Ok(items(&r["artists"]["index"]).iter().flat_map(|ix| items(&ix["artist"])).map(|ar| dir(&ar["name"], format!("ar:{}", ar["id"].as_str().unwrap_or("")))).collect())
 }
 
+/// The `Authorization` header Jellyfin wants: who's asking, and once logged in, the token.
+fn jf_header(token: &str) -> String {
+    let t = if token.is_empty() { String::new() } else { format!(", Token=\"{token}\"") };
+    format!("MediaBrowser Client=\"Snowbeat\", Device=\"Snowbeat\", DeviceId=\"snowbeat\", Version=\"1\"{t}")
+}
+
+/// The last Jellyfin login: (address, user, password, token, user id), reused while they're the same.
+static JF_LOGIN: std::sync::Mutex<Option<(String, String, String, String, String)>> = std::sync::Mutex::new(None);
+
+/// Logs in (or reuses the last login): the access token and the user's id.
+fn jf_login(s: &Server) -> Result<(String, String), String> {
+    let base = s.url.trim_end_matches('/');
+    if let Some((u, n, p, t, id)) = JF_LOGIN.lock().unwrap().clone()
+        && (u.as_str(), n.as_str(), p.as_str()) == (base, s.user.as_str(), s.password.as_str())
+    {
+        return Ok((t, id));
+    }
+    let body = serde_json::json!({ "Username": s.user, "Pw": s.password }).to_string();
+    let h = jf_header("");
+    let res = request(s, "POST", &format!("{base}/Users/AuthenticateByName"), &[("Authorization", &h), ("Content-Type", "application/json")], body.as_bytes())?;
+    let v: serde_json::Value = serde_json::from_str(&text(res)?).map_err(|_| "that address isn't a Jellyfin server".to_string())?;
+    let (Some(token), Some(id)) = (v["AccessToken"].as_str(), v["User"]["Id"].as_str()) else {
+        return Err("that address isn't a Jellyfin server".into());
+    };
+    *JF_LOGIN.lock().unwrap() = Some((base.into(), s.user.clone(), s.password.clone(), token.into(), id.into()));
+    Ok((token.into(), id.into()))
+}
+
+/// A Jellyfin API call's `Items`.
+fn jf_items(s: &Server, path_query: &str) -> Result<Vec<serde_json::Value>, String> {
+    let (token, _) = jf_login(s)?;
+    let h = jf_header(&token);
+    let res = request(s, "GET", &format!("{}{path_query}", s.url.trim_end_matches('/')), &[("Authorization", &h)], b"");
+    if res.is_err() {
+        *JF_LOGIN.lock().unwrap() = None; // an expired token logs in again next time
+    }
+    let v: serde_json::Value = serde_json::from_str(&text(res?)?).map_err(|_| "the server sent something unexpected".to_string())?;
+    Ok(v["Items"].as_array().cloned().unwrap_or_default())
+}
+
+/// Album artists, then an artist's albums ("ar:<id>"), then an album's songs ("al:<id>").
+fn jf_list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
+    let (token, uid) = jf_login(s)?;
+    let dir = |v: &serde_json::Value, pre: &str| Entry {
+        name: v["Name"].as_str().unwrap_or("?").to_string(),
+        dir: true,
+        id: format!("{pre}{}", v["Id"].as_str().unwrap_or("")),
+        size: 0,
+    };
+    if let Some(a) = id.strip_prefix("ar:") {
+        let q = format!("/Items?userId={uid}&IncludeItemTypes=MusicAlbum&Recursive=true&AlbumArtistIds={a}&SortBy=ProductionYear,SortName");
+        return Ok(jf_items(s, &q)?.iter().map(|al| dir(al, "al:")).collect());
+    }
+    if let Some(a) = id.strip_prefix("al:") {
+        let q = format!("/Items?userId={uid}&ParentId={a}&IncludeItemTypes=Audio&Recursive=true&Fields=Path,MediaSources&SortBy=ParentIndexNumber,IndexNumber,SortName");
+        return Ok(jf_items(s, &q)?.iter().map(|t| jf_song(s, &token, t)).collect());
+    }
+    Ok(jf_items(s, &format!("/Artists/AlbumArtists?userId={uid}&SortBy=SortName"))?.iter().map(|ar| dir(ar, "ar:")).collect())
+}
+
+/// A song: the file's own name when the server says (admins see paths), else "07 Title.flac"; downloaded as the
+/// original file (`static=true`, no transcoding).
+fn jf_song(s: &Server, token: &str, t: &serde_json::Value) -> Entry {
+    let src = &t["MediaSources"][0];
+    let path = src["Path"].as_str().or(t["Path"].as_str()).unwrap_or("");
+    let file = path.rsplit(['/', '\\']).next().filter(|f| is_music(f)).map(String::from);
+    // the container names the format, sometimes as a list ("mov,mp4,m4a,3gp,3g2,mj2")
+    let ext = src["Container"].as_str().or(t["Container"].as_str()).unwrap_or("").split(',').find(|e| crate::EXTENSIONS.contains(e)).unwrap_or("mp3");
+    let name = file.unwrap_or_else(|| format!("{:02} {}.{ext}", t["IndexNumber"].as_u64().unwrap_or(0), t["Name"].as_str().unwrap_or("?")));
+    let id = t["Id"].as_str().unwrap_or("");
+    Entry { name, dir: false, id: format!("{}/Audio/{id}/stream?static=true&api_key={token}", s.url.trim_end_matches('/')), size: src["Size"].as_u64().unwrap_or(0) }
+}
+
 /// host, share, and the path inside the share, of an smb:// URL.
 fn smb_parts(url: &str) -> Result<(String, String, String), String> {
     let rest = url.strip_prefix("smb://").ok_or("not an smb:// address")?;
@@ -472,6 +548,32 @@ mod tests {
         let got = std::fs::metadata(dir.join(safe_name(&t.name))).unwrap().len();
         println!("downloaded {} bytes (server said {})", got, t.size);
         assert_eq!(got, t.size);
+        let d = crate::decode::Decoder::open(&dir.join(safe_name(&t.name))).unwrap();
+        println!("decodes at {} Hz", d.rate);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Jellyfin's public demo (demo, no password): browse artist → album → songs, copy the smallest song.
+    #[test]
+    #[ignore]
+    fn live_jellyfin_demo() {
+        let s = Server { name: "demo".into(), kind: Kind::Jellyfin, url: "https://demo.jellyfin.org/stable".into(), user: "demo".into(), password: String::new() };
+        let bad = Server { user: "nobody-here".into(), password: "wrong".into(), ..s.clone() };
+        println!("wrong login: {:?}", list(&bad, "").map(|v| v.len()));
+        let artists = list(&s, "").unwrap();
+        println!("{} artists, first {:?}", artists.len(), artists.first().map(|a| &a.name));
+        let (albums, artist) = artists.iter().find_map(|a| list(&s, &a.id).ok().filter(|v| !v.is_empty()).map(|v| (v, a))).expect("an artist with albums");
+        println!("albums of {}: {:?}", artist.name, albums.iter().map(|a| &a.name).collect::<Vec<_>>());
+        let songs = list(&s, &albums[0].id).unwrap();
+        println!("songs: {:?}", songs.iter().map(|t| (&t.name, t.size)).collect::<Vec<_>>());
+        let dir = std::env::temp_dir().join("snowbeat-jellyfin-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = songs.iter().min_by_key(|t| t.size).unwrap();
+        download(&s, &t.id, &dir.join(safe_name(&t.name))).unwrap();
+        let got = std::fs::metadata(dir.join(safe_name(&t.name))).unwrap().len();
+        println!("downloaded {} bytes (server said {})", got, t.size);
+        assert!(got > 0 && (t.size == 0 || got == t.size));
         let d = crate::decode::Decoder::open(&dir.join(safe_name(&t.name))).unwrap();
         println!("decodes at {} Hz", d.rate);
         let _ = std::fs::remove_dir_all(&dir);
