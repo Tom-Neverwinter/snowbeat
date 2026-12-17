@@ -84,6 +84,10 @@ pub fn try_open_custom(path: &Path) -> Option<Result<OpenedCustom, String>> {
     if let Some((file, n)) = split_song(path) {
         return Some(open_song(&file, n - 1));
     }
+    // a plug-in the user added plays the extensions it claims; if it can't open the file, ours still try
+    if let Some(r) = crate::plugin::try_open(path) {
+        return Some(r);
+    }
     // MOD has no magic at the start: tracker modules go by extension
     #[cfg(feature = "tracker")]
     if path.extension().and_then(|e| e.to_str()).is_some_and(|e| crate::tracker::EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())) {

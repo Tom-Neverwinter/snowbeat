@@ -72,6 +72,8 @@ final class Native {
     /** A text file the user picked: kind says what for ("peq": an AutoEQ ParametricEQ.txt). */
     static native void textPicked(String kind, String name, String text);
     static native void soundFontPicked(String name, String path);
+    /** A decoder plug-in the user picked, copied into files/plugins. */
+    static native void pluginPicked(String path);
     /** The sweep to play for a room/car measurement. */
     static native float[] roomSweep(int rate);
     /** The mic's recording of that sweep: a correction is fitted for the output in use. */

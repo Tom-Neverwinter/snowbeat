@@ -225,7 +225,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Scrobbling through other apps** (Simple Last.fm Scrobbler): we scrobble directly *(PA, BP)*; option: Settings → Last.fm → "Tell scrobbler apps what's playing" (Simple Last.fm Scrobbler and Scrobble Droid broadcasts)
 - [x] **Choice of decoder backend** (ExoPlayer/MediaPlayer): we have one engine *(BP)*: our own decoders first (now with AC-3), Android's MediaCodec as a fallback on the phone (E-AC-3 in MP4/M4A) — #166
 - [ ] **Shizuku / root tweaks, direct volume control hacks** *(PA)*
-- [ ] **Loading custom native libraries** *(PA)*
+- [x] **Loading custom native libraries** *(PA)*: decoder plug-ins (.so/.dll) for more formats, added by hand in Settings › Audio & Playback › Plug-ins, kept in the app's private folder; a 5-function C interface, with a complete example in crates/plugin-example — #168
 
 ## 16. Android platform (Google changes, 2024–2026)
 - [x] ✅ **Predictive back breaks Back on Android 16+** (`onBackPressed` is never called at targetSdk 36): use `OnBackInvokedCallback` and forward Back to egui *(Google)*

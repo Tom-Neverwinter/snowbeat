@@ -348,6 +348,16 @@ mod jni_glue {
         .resolve::<ThrowRuntimeExAndDefault>()
     }
 
+    /// `void pluginPicked(String path)`: a plug-in the user picked, copied into the app's plug-ins folder.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_carplayer_Native_pluginPicked<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, path: JString<'a>) {
+        env.with_env(|env| -> Result<(), Error> {
+            core().add_plugin(Path::new(&path.try_to_string(env)?));
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
     /// `void textPicked(String kind, String name, String text)`: a text file the user picked (kind "peq": AutoEQ or REW).
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_carplayer_Native_textPicked<'a>(

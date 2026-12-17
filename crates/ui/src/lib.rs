@@ -90,6 +90,8 @@ pub struct CoreContext {
     pub car_profile_active: AtomicBool,
     /// Where the sound goes, for the format line: device, and for Bluetooth the codec (from Android).
     pub output_desc: Mutex<String>,
+    /// Decoder plug-ins the user added (the app's own folder, never shared storage).
+    pub plugin_dir: PathBuf,
     /// The last room/car measurement and the correction fitted to it, for the graph.
     pub room: Mutex<Option<(player_core::roomeq::Response, player_core::dsp::ParametricEq)>>,
     /// Bumped when a cover changes by hand, so the UI reloads the one it shows.
@@ -104,6 +106,12 @@ pub struct CoreContext {
 impl CoreContext {
     pub fn new(data_dir: PathBuf, default_music_dir: PathBuf, lastfm_dir: Option<PathBuf>) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&data_dir);
+        // plug-ins first, so the first scan already finds the formats they play
+        for (f, r) in player_core::plugin::load_dir(&data_dir.join("plugins")) {
+            if let Err(e) = r {
+                eprintln!("plug-in {}: {e}", f.display());
+            }
+        }
         let db_path = data_dir.join("library.sqlite");
         // an update downloaded last time has been installed by now (or abandoned): don't keep 20 MB around
         let _ = std::fs::remove_file(db_path.with_file_name("update.apk"));
@@ -233,6 +241,7 @@ impl CoreContext {
             car_profile_active: AtomicBool::new(false),
             output_desc: Mutex::new(String::new()),
             room: Mutex::new(None),
+            plugin_dir: data_dir.join("plugins"),
             last_rating: Mutex::new(None),
             notice: Mutex::new(None),
             share: Mutex::new(None),
@@ -605,6 +614,27 @@ impl CoreContext {
         if let Err(e) = saved {
             self.notify(format!("{name} is in use, but the files couldn't be saved ({e})"));
         }
+    }
+
+    /// A plug-in the user picked, already copied into [`Self::plugin_dir`]: loads it and rescans for its formats.
+    pub fn add_plugin(self: &Arc<Self>, file: &Path) {
+        match player_core::plugin::load(file) {
+            Ok((name, exts)) => {
+                self.notify(format!("Plug-in {name}: plays {}", exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(" ")));
+                self.trigger_scan();
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(file);
+                self.notify(format!("Not added: {e}"));
+            }
+        }
+        self.bump_rev();
+    }
+
+    /// Deletes a plug-in; it stays loaded until the app restarts.
+    pub fn remove_plugin(&self, file: &Path) {
+        let _ = std::fs::remove_file(file);
+        self.notify("Plug-in removed: it's gone after Snowbeat restarts");
     }
 
     /// Turns the correction off for the output in use (other devices keep theirs).
@@ -6310,6 +6340,36 @@ impl PlayerApp {
                     }
                     if !name.is_empty() && ui.small_button("Off").clicked() {
                         self.core.set_soundfont(None, "");
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Plug-ins:").size(13.0).color(p.text_secondary));
+                    let dir = self.core.plugin_dir.clone();
+                    let here: Vec<_> = player_core::plugin::loaded().into_iter().filter(|(_, _, f)| f.exists()).collect();
+                    if here.is_empty() {
+                        ui.label(RichText::new("none").size(13.0).color(p.text_primary));
+                    }
+                    for (name, exts, file) in here {
+                        ui.label(RichText::new(format!("{name} ({})", exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(" "))).size(13.0).color(p.text_primary));
+                        if ui.small_button("Remove").clicked() {
+                            self.core.remove_plugin(&file);
+                        }
+                    }
+                    if ui
+                        .small_button("Add…")
+                        .on_hover_text("A decoder plug-in (.so, .dll) for more formats. It runs inside Snowbeat with all its rights (your files, network, microphone): only add one you trust.")
+                        .clicked()
+                        && !self.core.platform_call("pickPlugin", String::new())
+                    {
+                        // desktop: loads what's in the plug-ins folder
+                        let _ = std::fs::create_dir_all(&dir);
+                        let found = player_core::plugin::load_dir(&dir);
+                        let ok = found.iter().filter(|(_, r)| r.is_ok()).count();
+                        let msg = if found.is_empty() { format!("Put the plug-in in {} and tap Add again", dir.display()) } else { format!("{ok} of {} plug-ins in {} loaded", found.len(), dir.display()) };
+                        self.show_toast(msg, None);
+                        if ok > 0 {
+                            self.core.trigger_scan();
+                        }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {

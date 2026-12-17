@@ -2,7 +2,7 @@
 
 // The decoders, loudness meter, output DSP and HTTPS are the player-decode crate (crates/decode), shared with
 // dsd-rst; re-exported here so `player_core::decode` and the other old paths keep working.
-pub use player_decode::{adts, apewv, codecs, cue, decode, dsp, loudness, midi, net, tracker, wma};
+pub use player_decode::{adts, apewv, codecs, cue, decode, dsp, loudness, midi, net, plugin, tracker, wma};
 
 pub mod ha;
 pub mod kodi;
@@ -79,7 +79,7 @@ pub fn scan_all(root: &Path) -> ScannedFiles {
                 dirs.push(p);
             } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
                 let low = ext.to_ascii_lowercase();
-                let is_aud = EXTENSIONS.contains(&low.as_str());
+                let is_aud = EXTENSIONS.contains(&low.as_str()) || player_decode::plugin::claims(&low);
                 let is_pl = !is_aud && playlist::PLAYLIST_EXTENSIONS.contains(&low.as_str());
                 if low == "cue" {
                     let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());

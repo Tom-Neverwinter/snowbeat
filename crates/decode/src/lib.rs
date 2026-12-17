@@ -13,6 +13,7 @@ pub mod cue;
 pub mod decode;
 pub mod dsp;
 pub mod loudness;
+pub mod plugin;
 #[cfg(feature = "midi")]
 pub mod midi;
 #[cfg(feature = "net")]

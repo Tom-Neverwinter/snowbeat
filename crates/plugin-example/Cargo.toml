@@ -1,0 +1,10 @@
+[package]
+name = "snowbeat-plugin-example"
+version = "0.1.0"
+edition = "2024"
+description = "A complete Snowbeat decoder plug-in: plays .sinetone files (\"440 2.5\": a tone's Hz and seconds); the template for real ones"
+publish = false
+
+[lib]
+# cdylib is the plug-in; rlib lets player-decode's test build it
+crate-type = ["cdylib", "rlib"]
