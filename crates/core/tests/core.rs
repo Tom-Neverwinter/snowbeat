@@ -8,6 +8,28 @@ fn fx(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-fixtures").join(name)
 }
 
+/// 16-bit mono given to the float API comes back from FLAC bit-exact and still one channel (dsd-rst's recordings).
+#[test]
+fn mono_16_bit_flac_is_bit_exact() {
+    use player_core::decode::Tags;
+    use player_core::encode::{EncodeFormat, encode_pcm_channels};
+    let pcm: Vec<i16> = (0..16_000i32).map(|i| ((i as f32 * 0.05).sin() * 12_000.0) as i16 ^ (i & 3) as i16).collect();
+    let f: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+    let p = std::env::temp_dir().join(format!("player-core-mono-{}.flac", std::process::id()));
+    encode_pcm_channels(&f, 1, 8_000, &Tags::default(), &p, EncodeFormat::Flac).unwrap();
+    let mut d = Decoder::open_with(&p, true).unwrap();
+    assert_eq!((d.rate, d.channels), (8_000, 1));
+    let mut out = Vec::new();
+    while let Some(b) = d.next() {
+        out.extend(b);
+    }
+    assert_eq!(d.verify(), Some(true));
+    std::fs::remove_file(&p).unwrap();
+    // it plays as stereo: the left channel is the input
+    let left: Vec<i16> = out.chunks(2).map(|s| (s[0] * 32_768.0) as i16).collect();
+    assert_eq!(left, pcm);
+}
+
 fn frames(d: &mut Decoder) -> usize {
     std::iter::from_fn(|| d.next()).map(|b| b.len() / 2).sum()
 }
@@ -2479,9 +2501,12 @@ fn sonic_analysis_feeds_radio_and_adventure() {
     let measured = player_core::sonic::analyze(std::path::Path::new(&p("a"))).unwrap();
     assert!((measured.bpm - 120.0).abs() < 2.0, "{measured:?}");
     lib.save_sonic(&p("a"), Some(&measured)).unwrap();
-    // b..e step away from a in tempo
+    // b..e step away from a in tempo. d is a little louder, off the a-e tempo line: on the line, c and d cost
+    // exactly the same at the adventure's middle step, and float rounding (which follows the dither of the
+    // encoded test songs) picked one
     for (i, n) in ["b", "c", "d", "e"].iter().enumerate() {
-        lib.save_sonic(&p(n), Some(&Features { bpm: measured.bpm * (1.0 + 0.1 * (i + 1) as f32), ..measured })).unwrap();
+        let energy = measured.energy + if *n == "d" { 0.5 } else { 0.0 };
+        lib.save_sonic(&p(n), Some(&Features { bpm: measured.bpm * (1.0 + 0.1 * (i + 1) as f32), energy, ..measured })).unwrap();
     }
     assert!(lib.sonic_todo().is_empty());
     assert_eq!(lib.sonic_radio(&p("a"), 3), [p("a"), p("b"), p("c"), p("d")]);

@@ -6,10 +6,13 @@ description = "Audio encoders (MP3, ALAC, FLAC, Opus, WAV, AIFF, TTA) with tags,
 
 [features]
 default = ["mp3"]
-# MP3 through LAME (C, built by mp3lame-sys): off for users that build pure Rust only (player-decode in dsd-rst)
+# MP3 through LAME (C, built by mp3lame-sys): off for users that build pure Rust only (dsd-rst)
 mp3 = ["dep:mp3lame-encoder"]
+# MP3 through rusty_mp3 (pure Rust, no C), used when `mp3` (LAME) is off: dsd-rst's call recordings
+mp3-pure = ["dep:rusty_mp3"]
 
 [dependencies]
 flacenc = { version = "=0.5.1", default-features = false }
 mp3lame-encoder = { version = "=0.3.0", optional = true }
 opus-pure = "=0.2.6"
+rusty_mp3 = { version = "=1.2.2", optional = true }
