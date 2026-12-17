@@ -257,7 +257,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Endless Auto-DJ queue** refilled by rule *(Research)*
 - [x] ✅ **Multiple saved queues**, each resuming where it left off *(Research)*
 - [x] ✅ **Ordered "play next"** (keeps the order you tapped) *(Research)*
-- [ ] **Android Auto custom browse actions** (Play next, Add to Car Keepers on list items) *(Research)*
+- [x] **Android Auto custom browse actions** (Play next, Add to Car Keepers on list items) *(Research)*: not possible yet, Android Auto 18.1 ignores browse actions (tried twice; the patch is kept in targets/patches) — #197
 - [x] ✅ **Android Auto configurable tabs/rows and A–Z splits** for long lists *(Research)*: tabs setting (Home + first 3 Manage Pages pages); lists over 150 split into A–Z folders. Grid rows not done (items have no artwork)
 - [x] ✅ **Spoken track announcements** on track change *(Research)*
 - [x] ✅ **Word-synced lyrics** (enhanced LRC, TTML, SYLT) and a sync editor *(Research)* · UI: song.ttml beside the song, ID3 SYLT, and Stamp next line / Undo stamp in the lyrics editor
@@ -280,5 +280,5 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **LRCLIB synced-lyrics download** *(Research)*: synced first, plain if that is all there is; only when you ask
 - [x] **Wear OS companion** (controls and a tile) *(Research)* — the watch's own media controls drive Snowbeat; the Snowbeat tile shows the song and its previous / play-pause / next work through the watch's copy of the session (granted once over adb, see `android/build-wear.sh`); its 👍 needs a watch whose Play services passes phone messages
 - [x] **OpenSubsonic / Navidrome / Jellyfin client** *(Research)*: OpenSubsonic/Navidrome ✅ (opt-in; browse artists and albums, copy them into the music folder); Jellyfin not yet — #217
-- [ ] **DLNA/UPnP and SMB/WebDAV network shares** *(Research)*: sharing the music folder ✅ (WebDAV r/w with a password, DLNA server), copying from other WebDAV/DLNA/SMB shares ✅ (SMB opt-in; 2.x, no SMB 3 encryption) — #218
+- [x] **DLNA/UPnP and SMB/WebDAV network shares** *(Research)*: sharing the music folder ✅ (WebDAV r/w with a password, DLNA server), copying from other WebDAV/DLNA/SMB shares ✅ (SMB opt-in; 2.x, no SMB 3 encryption) — #218
 - [x] **LLM for free-form voice requests** ("play something upbeat") *(Research)*: mood requests ✅ without an LLM (upbeat, chill, sad, happy, from measured tempo/loudness/key/brightness, or genre before measuring); an LLM not built — #219
