@@ -33,6 +33,9 @@ pub(crate) use crate::cursor::{
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
+/// Snowbeat patch: when the window last got focus back, and the touches that started since (see the input handler)
+static FOCUSED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static LIVE_TOUCHES: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
@@ -224,6 +227,7 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::GainedFocus => {
                     HAS_FOCUS.store(true, Ordering::Relaxed);
+                    *FOCUSED_AT.lock().unwrap() = Some(std::time::Instant::now());
                     callback(
                         event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
@@ -402,6 +406,38 @@ impl<T: 'static> EventLoop<T> {
                         };
 
                     for pointer in pointers {
+                        // Snowbeat patch: a touch counts only if it started while this window had focus, and not
+                        // in the half second after it got focus back. A tap on a system dialog over the app (a
+                        // permission prompt) otherwise also pressed whatever lay under it (#256 measurements
+                        // switched the EQ's bands). Its later moves and its end go the same way as its start.
+                        {
+                            let id = pointer.pointer_id();
+                            let mut live = LIVE_TOUCHES.lock().unwrap();
+                            let known = live.contains(&id);
+                            match phase {
+                                event::TouchPhase::Started => {
+                                    let settled = FOCUSED_AT.lock().unwrap().is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(500));
+                                    if !HAS_FOCUS.load(Ordering::Relaxed) || !settled {
+                                        live.retain(|&x| x != id);
+                                        continue;
+                                    }
+                                    if !known {
+                                        live.push(id);
+                                    }
+                                },
+                                event::TouchPhase::Moved => {
+                                    if !known {
+                                        continue;
+                                    }
+                                },
+                                event::TouchPhase::Ended | event::TouchPhase::Cancelled => {
+                                    if !known {
+                                        continue;
+                                    }
+                                    live.retain(|&x| x != id);
+                                },
+                            }
+                        }
                         let location =
                             PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
                         trace!(
