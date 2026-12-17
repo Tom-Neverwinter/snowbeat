@@ -6342,6 +6342,26 @@ impl PlayerApp {
                         self.core.set_soundfont(None, "");
                     }
                 });
+                // Bluetooth codec through Shizuku (#167): Android keeps this in Developer options, out of apps' reach
+                let mut shizuku = self.ensure_lib().and_then(|l| l.get_setting("shizuku")).is_some_and(|v| v == "1");
+                if cfg!(target_os = "android")
+                    && ui
+                        .checkbox(&mut shizuku, "Bluetooth codec through Shizuku")
+                        .on_hover_text("Choose the codec your headphones or car use (LDAC, AAC…) from here. Needs the free Shizuku app, started; Snowbeat asks for its access once.")
+                        .changed()
+                {
+                    self.save_setting("shizuku", if shizuku { "1" } else { "0" });
+                }
+                if cfg!(target_os = "android") && shizuku {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Codec:").size(13.0).color(p.text_secondary));
+                        for (label, args) in [("Which?", ""), ("SBC", "0"), ("AAC", "1"), ("aptX", "2"), ("aptX HD", "3"), ("LDAC 990", "4 1000"), ("LDAC 660", "4 1001"), ("LDAC 330", "4 1002"), ("LDAC auto", "4 1003")] {
+                            if ui.small_button(label).clicked() {
+                                self.core.platform_call("btCodec", args.to_string());
+                            }
+                        }
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Plug-ins:").size(13.0).color(p.text_secondary));
                     let dir = self.core.plugin_dir.clone();

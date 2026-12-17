@@ -224,7 +224,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ❌ **Video search / web video** *(BP)* — not planned: not audio (#164)
 - [x] ✅ **Scrobbling through other apps** (Simple Last.fm Scrobbler): we scrobble directly *(PA, BP)*; option: Settings → Last.fm → "Tell scrobbler apps what's playing" (Simple Last.fm Scrobbler and Scrobble Droid broadcasts)
 - [x] **Choice of decoder backend** (ExoPlayer/MediaPlayer): we have one engine *(BP)*: our own decoders first (now with AC-3), Android's MediaCodec as a fallback on the phone (E-AC-3 in MP4/M4A) — #166
-- [ ] **Shizuku / root tweaks, direct volume control hacks** *(PA)*
+- [ ] **Shizuku / root tweaks, direct volume control hacks** *(PA)*: Bluetooth codec (SBC/AAC/aptX/aptX HD/LDAC and its bitrate) set from Settings through Shizuku ✅ built, not yet tried with headphones; turning off Bluetooth absolute volume isn't possible (the shell can't set it, only root) — #167
 - [x] **Loading custom native libraries** *(PA)*: decoder plug-ins (.so/.dll) for more formats, added by hand in Settings › Audio & Playback › Plug-ins, kept in the app's private folder; a 5-function C interface, with a complete example in crates/plugin-example — #168
 
 ## 16. Android platform (Google changes, 2024–2026)

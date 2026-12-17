@@ -152,6 +152,43 @@ public class MainActivity extends NativeActivity {
     private static final int MIC_PERMISSION = 78;
 
     /** Called from Rust: measures the room/car (asks for the mic first). */
+    /** Called from Rust: show ("") or set ("<codec type> [LDAC quality]") the Bluetooth codec through Shizuku (#167),
+     *  which runs ShellCodec from this APK with the shell's rights. The answer comes back as a notice. */
+    public void btCodec(String args) {
+        new Thread(() -> {
+            try {
+                if (!rikka.shizuku.Shizuku.pingBinder()) {
+                    Native.notice("Shizuku isn't running: install Shizuku from the Play Store, start it, then try again");
+                    return;
+                }
+                if (rikka.shizuku.Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                    rikka.shizuku.Shizuku.addRequestPermissionResultListener(new rikka.shizuku.Shizuku.OnRequestPermissionResultListener() {
+                        @Override public void onRequestPermissionResult(int code, int result) {
+                            rikka.shizuku.Shizuku.removeRequestPermissionResultListener(this);
+                            if (result == PackageManager.PERMISSION_GRANTED) btCodec(args);
+                            else Native.notice("Shizuku access refused: the codec stays as it is");
+                        }
+                    });
+                    rikka.shizuku.Shizuku.requestPermission(79);
+                    return;
+                }
+                String cmd = "CLASSPATH=" + getApplicationInfo().sourceDir + " app_process / app.carplayer.ShellCodec " + args.replaceAll("[^0-9 ]", "");
+                // newProcess is private in Shizuku 13 but still there; it's how a client runs a command as the shell
+                java.lang.reflect.Method m = rikka.shizuku.Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+                m.setAccessible(true);
+                java.lang.Process p = (java.lang.Process) m.invoke(null, new String[] {"sh", "-c", cmd}, null, null);
+                String out = "";
+                try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
+                    for (String l; (l = r.readLine()) != null; ) if (l.startsWith("OK ") || l.startsWith("ERR ")) out = l;
+                }
+                p.waitFor();
+                Native.notice(out.startsWith("OK ") ? out.substring(3) : out.isEmpty() ? "The codec change didn't answer" : out.substring(4));
+            } catch (Throwable t) {
+                Native.notice("Shizuku: " + t);
+            }
+        }, "bt-codec").start();
+    }
+
     public void measureRoom(String unused) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);

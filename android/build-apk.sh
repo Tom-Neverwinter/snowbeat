@@ -42,7 +42,8 @@ W=targets/android/apk; rm -rf $W; mkdir -p $W/lib $W/gen $W/classes $W/dex andro
 # Google's Wearable Data Layer for the watch tile (#216): fetched once into targets/phone-deps, resources linked
 # with ours (the R classes of each library come from --extra-packages), classes dexed with ours
 D=targets/phone-deps
-python -I android/fetch-aars.py $D com.google.android.gms:play-services-wearable:20.0.1 >/dev/null
+# and Shizuku's client (#167), to set the Bluetooth codec with the shell's rights
+python -I android/fetch-aars.py $D com.google.android.gms:play-services-wearable:20.0.1 dev.rikka.shizuku:api:13.1.5 dev.rikka.shizuku:provider:13.1.5 >/dev/null
 LIBRES=""
 for r in $D/res/*/; do n=$(basename "$r"); "$BT/aapt2.exe" compile --dir "$r" -o $W/lib-$n.zip; LIBRES="$LIBRES $W/lib-$n.zip"; done
 "$BT/aapt2.exe" link -o $W/base.apk --manifest android/AndroidManifest.xml -I "$JAR" --java $W/gen --debug-mode \

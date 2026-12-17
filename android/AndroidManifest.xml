@@ -47,6 +47,14 @@
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules">
         <meta-data android:name="com.google.android.gms.car.application" android:resource="@xml/automotive_app_desc" />
+        <!-- Shizuku hands its binder to the app through this (#167); nothing else can call it -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="app.carplayer.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
