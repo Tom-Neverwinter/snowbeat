@@ -165,12 +165,15 @@ public class MainActivity extends NativeActivity {
     /** Plays the sweep on whatever the music plays on (the car over Bluetooth) and records it with the phone's own mic. */
     private void measure() {
         final int rate = 48000;
+        android.media.AudioManager vol = getSystemService(android.media.AudioManager.class);
+        if (vol.isStreamMute(android.media.AudioManager.STREAM_MUSIC) || vol.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) == 0) {
+            Native.notice("The media volume is off: turn it up to a normal listening level, then measure");
+            measuring.set(false);
+            return;
+        }
         Native.cmd(1, 0); // pause the music
-        Native.notice("Measuring: keep quiet for 9 seconds…");
-        float[] sweep = Native.roomSweep(rate);
-        // a second of silence first: a sleeping Bluetooth link or a car fading in would otherwise eat the bass
-        float[] out = new float[rate + sweep.length + rate];
-        System.arraycopy(sweep, 0, out, rate, sweep.length);
+        Native.notice("Measuring: you'll hear a rising tone for 5 seconds; keep quiet…");
+        float[] out = Native.roomSweep(rate); // silence, the sweep, silence
         float[] rec = new float[out.length + rate]; // and a second more: Bluetooth's delay
         android.media.AudioRecord r = null;
         android.media.AudioTrack t = null;

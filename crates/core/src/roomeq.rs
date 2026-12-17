@@ -14,8 +14,15 @@ const SWEEP_SECS: f32 = 5.0;
 const FIT_LO: f32 = 40.0;
 const FIT_HI: f32 = 12_000.0;
 
-/// The sweep to play: 20 Hz to 20 kHz exponential, 5 s, −6 dBFS, 10 ms fades.
+/// What to play: a second of silence (a sleeping Bluetooth link or a car fading in would otherwise eat the start,
+/// the bass, and it's what the room sounds like without the sweep), the sweep, then a second for the room's decay.
 pub fn sweep(rate: u32) -> Vec<f32> {
+    let gap = vec![0.0; rate as usize];
+    [gap.as_slice(), &chirp(rate), &gap].concat()
+}
+
+/// The sweep itself: 20 Hz to 20 kHz exponential, 5 s, −6 dBFS, 10 ms fades.
+fn chirp(rate: u32) -> Vec<f32> {
     let n = (SWEEP_SECS * rate as f32) as usize;
     let l = SWEEP_SECS / (F2 / F1).ln();
     let fade = rate as usize / 100;
@@ -40,14 +47,25 @@ pub type Response = Vec<(f32, f32)>;
 
 /// The response from a recording of [`sweep`] (any delay, e.g. Bluetooth's), or why it can't be measured.
 pub fn response(rec: &[f32], rate: u32) -> Result<Response, String> {
-    let loudest = rec.iter().fold(0f32, |m, x| m.max(x.abs()));
-    if loudest < 0.002 {
-        return Err("The mic didn't hear the sweep: turn the volume up and try again".into());
+    let r = rate as usize;
+    if rec.len() < r * 6 {
+        return Err("The recording stopped early: try again".into());
     }
-    if loudest > 0.98 {
+    if rec.iter().any(|x| x.abs() > 0.98) {
         return Err("Too loud for the mic: turn the volume down a little and try again".into());
     }
-    let s = sweep(rate);
+    // the sweep must be clearly louder than the room: the silent second before it against the middle of it (Bluetooth
+    // up to half a second late). Without this a muted phone still "measures": a trace of the output leaks into the
+    // mic inside the phone, and deconvolution, ~50 dB of gain, finds it.
+    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    let (room, heard) = (rms(&rec[r / 10..r * 9 / 10]), rms(&rec[r * 3 / 2..r * 11 / 2]));
+    if heard < (room * 3.16).max(1e-4) {
+        return Err(format!(
+            "The sweep wasn't clearly louder than the room ({:.0} dB over it, 10 needed): turn the volume up, or the fan or engine off, and try again",
+            20.0 * (heard / room.max(1e-9)).log10()
+        ));
+    }
+    let s = chirp(rate);
     let n = (rec.len() + s.len()).next_power_of_two();
     let pad = |x: &[f32]| -> Vec<(f32, f32)> { x.iter().map(|&v| (v, 0.0)).chain(std::iter::repeat((0.0, 0.0))).take(n).collect() };
     let (mut sp, mut rp) = (pad(&s), pad(rec));
@@ -206,7 +224,7 @@ mod tests {
         d.set_parametric(Some(car.clone()));
         let mut buf: Vec<f32> = vec![0.0; 9600 * 2];
         buf.extend(sweep(48_000).iter().flat_map(|&x| [x, x]));
-        buf.extend(vec![0.0; 48_000 * 2]);
+        buf.extend(vec![0.0; 48_000 * 2 - 9600 * 2]);
         d.process(&mut buf);
         let mut seed = 1u32;
         let rec: Vec<f32> = buf
@@ -233,7 +251,18 @@ mod tests {
         assert_eq!(back.filters.len(), p.filters.len());
         assert!(to_rew(&resp).lines().count() > 200);
 
-        assert!(response(&vec![0.0; 48_000 * 7], 48_000).is_err(), "silence");
+        assert!(response(&vec![0.0; 48_000 * 8], 48_000).is_err(), "silence");
+        // a muted phone: only the room's noise (a fan) and a faint trace of the sweep leaking inside the phone
+        let mut seed = 7u32;
+        let leak: Vec<f32> = [vec![0.0; 9600], sweep(48_000), vec![0.0; 48_000 - 9600]]
+            .concat()
+            .iter()
+            .map(|&x| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                0.02 * (seed as f32 / u32::MAX as f32 - 0.5) + 1e-4 * x
+            })
+            .collect();
+        assert!(response(&leak, 48_000).unwrap_err().contains("louder than the room"));
         let mut clipped = rec.clone();
         clipped[1000] = 1.0;
         assert!(response(&clipped, 48_000).is_err(), "a clipping mic");
