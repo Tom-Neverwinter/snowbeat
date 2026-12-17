@@ -389,6 +389,7 @@ public class PlaybackService extends MediaBrowserService {
         long seq = -1;
         long lastQueueSeq = -1;
         long lastWindowBucket = -1;
+        boolean lastLiked = false;
         while (alive) {
             try {
                 final String raw = Native.waitStatus(seq);
@@ -412,8 +413,11 @@ public class PlaybackService extends MediaBrowserService {
                     lastRate = f[15];
                     bitPerfect(Integer.parseInt(f[15]));
                 }
-                if (s == seq && !uiPlay) continue;
+                // a like doesn't move the engine's seq, but the notification's thumb shows it
+                boolean likedNow = "1".equals(f[10]);
+                if (s == seq && !uiPlay && likedNow == lastLiked) continue;
                 seq = s;
+                lastLiked = likedNow;
 
                 long idx = Long.parseLong(f[2]);
                 long qSeq = f.length > 12 ? Long.parseLong(f[12]) : s;
@@ -526,6 +530,7 @@ public class PlaybackService extends MediaBrowserService {
             .putString(MediaMetadata.METADATA_KEY_ARTIST, f[7])
             .putString(MediaMetadata.METADATA_KEY_ALBUM, f[8])
             .putLong(MediaMetadata.METADATA_KEY_DURATION, dur);
+        liked = "1".equals(f[10]);
         if ("1".equals(f[10])) mb.putRating(MediaMetadata.METADATA_KEY_USER_RATING, Rating.newThumbRating(true));
         if (bmp != null) {
             mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, bmp);
@@ -622,6 +627,9 @@ public class PlaybackService extends MediaBrowserService {
             .putExtra("secs", (int) (durMs / 1000)).putExtra("source", "P"));
     }
 
+    /** The song playing now is liked (from the last status line). */
+    private boolean liked;
+
     private PlaybackState playbackState(int st, long pos, long queueId) {
         PlaybackState.Builder b = new PlaybackState.Builder()
             .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
@@ -633,8 +641,10 @@ public class PlaybackService extends MediaBrowserService {
         String pick = Native.setting("notif_buttons");
         for (String k : (pick.isEmpty() ? "like,dislike" : pick).split(",")) {
             switch (k) {
-                case "like": b.addCustomAction(new PlaybackState.CustomAction.Builder(LIKE, "Like", R.drawable.thumb_up).build()); break;
-                case "dislike": b.addCustomAction(new PlaybackState.CustomAction.Builder(DISLIKE, "Dislike", R.drawable.thumb_down).build()); break;
+                // filled once liked (the system tints these one colour, so the shape shows the state)
+                case "like": b.addCustomAction(new PlaybackState.CustomAction.Builder(LIKE, liked ? "Liked" : "Like",
+                        liked ? R.drawable.thumb_up : R.drawable.thumb_up_outline).build()); break;
+                case "dislike": b.addCustomAction(new PlaybackState.CustomAction.Builder(DISLIKE, "Dislike", R.drawable.thumb_down_outline).build()); break;
                 case "shuffle": b.addCustomAction(new PlaybackState.CustomAction.Builder(A_SHUFFLE, "Shuffle", R.drawable.ic_shuffle).build()); break;
                 case "repeat": b.addCustomAction(new PlaybackState.CustomAction.Builder(A_REPEAT, "Repeat", R.drawable.ic_repeat).build()); break;
                 case "back10": b.addCustomAction(new PlaybackState.CustomAction.Builder(BACK10, "Back 10 seconds", R.drawable.ic_replay10).build()); break;

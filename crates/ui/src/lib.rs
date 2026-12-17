@@ -4841,7 +4841,10 @@ impl PlayerApp {
                     ui.add_space(((avail_w - util_w) * 0.5).max(4.0));
                     ui.spacing_mut().item_spacing.x = 38.0;
 
-                    if icon_button(ui, Icon::ThumbDown, 38.0, Color32::TRANSPARENT, p.text_muted, 19.0).clicked()
+                    // green / red, on a tinted disc, once the song is liked / disliked; brighter than the queue icon either way
+                    let (down_bg, down_fg) = rated(self.cur_stats.dislikes > 0, DISLIKED, p.text_secondary);
+                    let (up_bg, up_fg) = rated(self.cur_stats.likes > 0, LIKED, p.text_secondary);
+                    if icon_button(ui, Icon::ThumbDown, 38.0, down_bg, down_fg, 19.0).clicked()
                         && !status.path.is_empty()
                     {
                         self.handle_dislike();
@@ -4851,8 +4854,7 @@ impl PlayerApp {
                         self.tab = Tab::Queue;
                     }
 
-                    let liked_col = if self.cur_stats.likes > 0 { ice } else { p.text_muted };
-                    if icon_button(ui, Icon::ThumbUp, 38.0, Color32::TRANSPARENT, liked_col, 19.0).clicked()
+                    if icon_button(ui, Icon::ThumbUp, 38.0, up_bg, up_fg, 19.0).clicked()
                         && !status.path.is_empty()
                     {
                         self.handle_like();
@@ -8564,6 +8566,14 @@ pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
     out
 }
 
+
+const LIKED: Color32 = Color32::from_rgb(88, 204, 120);
+const DISLIKED: Color32 = Color32::from_rgb(236, 96, 96);
+
+/// A rating button's (background, icon) colours: the rating's colour on a disc of it when set, else plain.
+fn rated(on: bool, col: Color32, off: Color32) -> (Color32, Color32) {
+    if on { (Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 46), col) } else { (Color32::TRANSPARENT, off) }
+}
 
 /// The measurement (grey), the target (faint) and the result with the correction (ice), 20 Hz–20 kHz, ±15 dB.
 fn room_graph(ui: &mut Ui, resp: &player_core::roomeq::Response, fit: &player_core::dsp::ParametricEq, p: &Palette) {
