@@ -1756,6 +1756,8 @@ pub struct PlayerApp {
     lyrics: Option<player_core::lyrics::Lyrics>,
     pending_lyrics: Arc<Mutex<Option<(String, Option<player_core::lyrics::Lyrics>)>>>,
     show_lyrics: bool,
+    /// Now Playing, portrait: the height of everything but the cover last frame, so the cover leaves room for it
+    np_rest_h: f32,
     lyrics_line: Option<usize>,
     lyrics_offset_ms: i64,
     /// The lyrics editor: song path and the text being edited.
@@ -1973,6 +1975,7 @@ impl PlayerApp {
             lyrics: None,
             pending_lyrics: Arc::new(Mutex::new(None)),
             show_lyrics: cfg.get("show_lyrics").is_some_and(|v| v == "1"),
+            np_rest_h: 0.0,
             lyrics_line: None,
             lyrics_offset_ms: cfg.get("lyrics_offset_ms").and_then(|v| v.parse().ok()).unwrap_or(0),
             lyrics_editor: None,
@@ -4328,7 +4331,9 @@ impl PlayerApp {
         let art_side = if landscape {
             (avail_h * 0.78).min(avail_w * 0.42).clamp(120.0, 360.0)
         } else {
-            (avail_w * 0.78).min(avail_h * 0.46).clamp(160.0, 320.0)
+            // what's left once the other rows (lyrics button, a two-line title, the rating row…) have their room
+            let fit = if self.np_rest_h > 0.0 { avail_h - self.np_rest_h - 8.0 } else { avail_h * 0.46 };
+            (avail_w * 0.78).min(fit).clamp(160.0, 320.0)
         };
 
         let mut part = |ui: &mut Ui, which: u8| {
@@ -4906,10 +4911,16 @@ impl PlayerApp {
                 });
             });
         } else {
+            let top = ui.cursor().top();
             ui.vertical_centered(|ui| {
                 part(ui, 0);
                 part(ui, 1);
             });
+            let rest = ui.cursor().top() - top - art_side;
+            if (rest - self.np_rest_h).abs() > 1.0 {
+                self.np_rest_h = rest;
+                ui.ctx().request_repaint();
+            }
         }
 
         if let Some((id, name)) = pending_jump {
