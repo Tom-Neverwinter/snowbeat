@@ -69,7 +69,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **EQ presets**: save, rename, import/export *(PA, BP)*
 - [x] ✅ **Per-folder / per-album / per-device presets** (e.g. one for the car, one for headphones) *(PA "Folder Presets")*
 - [x] ✅ **EQ spectrum display** *(PA)*
-- [ ] **Room/vehicle sound correction** *(Research)*: a correction kept per output device (each Bluetooth device by name) ✅, loaded from REW (Room EQ Wizard) or AutoEQ Equalizer APO files ✅; measured in the app with the phone mic (log sweep, deconvolution, 1/6-octave smoothing, filters fitted to a house curve, saved as REW/APO files) ✅ built, not yet tried in the car — #256
+- [x] **Room/vehicle sound correction** *(Research)*: a correction kept per output device (each Bluetooth device by name) ✅, loaded from REW (Room EQ Wizard) or AutoEQ Equalizer APO files ✅; measured in the app with the phone mic (log sweep, deconvolution, 1/6-octave smoothing, filters fitted to a house curve, saved as REW/APO files) ✅, measured on the Pixel in a room with a fan running (two runs matched) — #256
 - [x] ✅ **Loudness scan** (EBU R128) to make ReplayGain values for untagged files *(Plan)*
 - [x] ✅ **Mono downmix** (one earbud) *(New)*
 

@@ -159,11 +159,17 @@ pub fn fit(resp: &Response, name: &str) -> ParametricEq {
     let mut filters: Vec<ParamFilter> = Vec::new();
     // points given up on: a dip already boosted as far as allowed (a cancellation no boost fixes)
     let mut skip = vec![false; pts.len()];
+    // where the speaker plays: out from 1 kHz until it's 12 dB down. Below and above that it can't be boosted back
+    // (a phone speaker has no bass to lift), and trying only costs headroom and makes it distort; cuts are fine
+    let mid = (0..pts.len()).min_by(|&a, &b| (pts[a].0 / 1000.0).log2().abs().total_cmp(&(pts[b].0 / 1000.0).log2().abs())).unwrap_or(0);
+    let plays = |j: usize| pts[j].1 > -12.0;
+    let low = (0..=mid).rev().take_while(|&j| plays(j)).last().unwrap_or(mid);
+    let high = (mid..pts.len()).take_while(|&j| plays(j)).last().unwrap_or(mid);
     let err = |fs: &[ParamFilter]| -> Vec<f32> { pts.iter().map(|&(f, db)| db + fs.iter().map(|p| filter_db(p, f)).sum::<f32>() - target(f)).collect() };
     while filters.len() < 10 {
         let e = err(&filters);
         let score = |x: f32| if x > 0.0 { x } else { -x * 0.5 };
-        let Some(i) = (0..e.len()).filter(|&j| !skip[j]).max_by(|&a, &b| score(e[a]).total_cmp(&score(e[b]))) else { break };
+        let Some(i) = (0..e.len()).filter(|&j| !skip[j] && (e[j] > 0.0 || (low..=high).contains(&j))).max_by(|&a, &b| score(e[a]).total_cmp(&score(e[b]))) else { break };
         if score(e[i]) < 1.0 {
             break;
         }
@@ -211,6 +217,25 @@ pub fn to_rew(resp: &Response) -> String {
 mod tests {
     use super::*;
     use crate::dsp::Dsp;
+
+    /// A phone speaker (measured on the Pixel): nothing below about 150 Hz. No boost goes there, so no headroom
+    /// is spent on bass it can't play.
+    #[test]
+    fn a_speaker_without_bass_isnt_boosted_there() {
+        let resp: Response = (0..240)
+            .map(|i| {
+                let f = 20.0 * 2f32.powf(i as f32 / 24.0);
+                // 12 dB down at 145 Hz, 24 dB an octave below; a 4 kHz hump
+                let lowcut = if f < 145.0 { -12.0 - 24.0 * (145.0 / f).log2() } else { -12.0 * (1.0 - ((f / 145.0).log2() / 1.0).min(1.0)) };
+                (f, lowcut + 6.0 * (-((f / 4000.0).log2() / 0.7).powi(2)).exp())
+            })
+            .filter(|p| p.0 <= 20_000.0)
+            .collect();
+        let eq = fit(&resp, "phone");
+        assert!(eq.filters.iter().all(|p| p.gain <= 0.0 || p.freq >= 140.0), "{:?}", eq.filters);
+        assert!(eq.filters.iter().any(|p| p.gain < -3.0 && (p.freq / 4000.0).log2().abs() < 0.5), "the hump is still cut: {:?}", eq.filters);
+        assert!(eq.preamp > -8.0, "headroom only for boosts it can play: {} {:?}", eq.preamp, eq.filters);
+    }
 
     #[test]
     fn a_simulated_car_is_measured_and_corrected() {
