@@ -74,29 +74,38 @@ pub fn response(rec: &[f32], rate: u32) -> Result<Response, String> {
     // REW-style window: 1 ms before the peak, 300 ms after (the car's or room's reflections, not its noise)
     let (pre, post) = (rate as usize / 1000, rate as usize * 3 / 10);
     let m = 65_536usize.max((pre + post).next_power_of_two());
-    let mut w = vec![(0.0, 0.0); m];
-    for i in 0..pre + post {
-        let g = if i < pre {
-            0.5 - 0.5 * (std::f32::consts::PI * i as f32 / pre as f32).cos()
-        } else {
-            let k = (i - pre) as f32 / post as f32;
-            if k < 0.8 { 1.0 } else { 0.5 + 0.5 * (std::f32::consts::PI * (k - 0.8) / 0.2).cos() }
-        };
-        w[i].0 = g * ir[(peak + n - pre + i) % n];
-    }
-    fft(&mut w);
-    let power: Vec<f32> = w[..m / 2].iter().map(|c| c.0 * c.0 + c.1 * c.1).collect();
     let bin = rate as f32 / m as f32;
-    // 1/6-octave smoothing: the mean power within ±1/12 octave of each point
-    let mut out: Response = (0..)
-        .map(|i| F1 * 2f32.powf(i as f32 / 24.0))
-        .take_while(|&f| f <= F2)
-        .map(|f| {
-            let (a, b) = ((f * 2f32.powf(-1.0 / 12.0) / bin).round() as usize, (f * 2f32.powf(1.0 / 12.0) / bin).round() as usize);
-            let (a, b) = (a.min(power.len() - 1), b.clamp(a + 1, power.len()));
-            (f, 10.0 * (power[a..b].iter().sum::<f32>() / (b - a) as f32).max(1e-20).log10())
-        })
-        .collect();
+    // the windowed stretch of the IR from `at`, 1/6-octave smoothed (the mean power within ±1/12 octave), in dB
+    let smoothed = |at: usize| -> Vec<(f32, f32)> {
+        let mut w = vec![(0.0, 0.0); m];
+        for i in 0..pre + post {
+            let g = if i < pre {
+                0.5 - 0.5 * (std::f32::consts::PI * i as f32 / pre as f32).cos()
+            } else {
+                let k = (i - pre) as f32 / post as f32;
+                if k < 0.8 { 1.0 } else { 0.5 + 0.5 * (std::f32::consts::PI * (k - 0.8) / 0.2).cos() }
+            };
+            w[i].0 = g * ir[(at + n - pre + i) % n];
+        }
+        fft(&mut w);
+        let power: Vec<f32> = w[..m / 2].iter().map(|c| c.0 * c.0 + c.1 * c.1).collect();
+        (0..)
+            .map(|i| F1 * 2f32.powf(i as f32 / 24.0))
+            .take_while(|&f| f <= F2)
+            .map(|f| {
+                let (a, b) = ((f * 2f32.powf(-1.0 / 12.0) / bin).round() as usize, (f * 2f32.powf(1.0 / 12.0) / bin).round() as usize);
+                let (a, b) = (a.min(power.len() - 1), b.clamp(a + 1, power.len()));
+                (f, 10.0 * (power[a..b].iter().sum::<f32>() / (b - a) as f32).max(1e-20).log10())
+            })
+            .collect()
+    };
+    // the same window over a stretch with no sound in it: the noise floor; where the speaker barely rises above it
+    // (a phone's own speaker at 30 Hz, say) the "response" is only noise, so those points are left out
+    let floor = smoothed(peak + n / 2);
+    let mut out: Response = smoothed(peak).into_iter().zip(floor).filter(|(s, f)| s.1 > f.1 + 10.0).map(|(s, _)| s).collect();
+    if out.iter().filter(|p| (200.0..=2000.0).contains(&p.0)).count() < 24 {
+        return Err("Too noisy to measure: switch the engine and fan off, keep quiet, and try again".into());
+    }
     let mid: Vec<f32> = out.iter().filter(|p| (200.0..=2000.0).contains(&p.0)).map(|p| p.1).collect();
     let mean = mid.iter().sum::<f32>() / mid.len() as f32;
     out.iter_mut().for_each(|p| p.1 -= mean);
@@ -144,7 +153,10 @@ pub fn fit(resp: &Response, name: &str) -> ParametricEq {
         let half = |r: &mut dyn Iterator<Item = usize>| r.take_while(|&j| e[j].signum() == e[i].signum() && e[j].abs() > e[i].abs() / 2.0).last().unwrap_or(i);
         let (lo, hi) = (half(&mut (0..=i).rev()), half(&mut (i..e.len())));
         let bw = (pts[hi].0 / pts[lo].0).log2().max(1.0 / 12.0);
-        let q = (2f32.powf(bw / 2.0) / (2f32.powf(bw) - 1.0)).clamp(0.5, if e[i] < 0.0 { 2.0 } else { 8.0 });
+        // narrow cuts only for low resonances (room/car modes); higher up a narrow wiggle moves with the mic a few
+        // cm away, so only its broad shape is corrected
+        let max_q = if e[i] < 0.0 { 2.0 } else if pts[i].0 < 300.0 { 8.0 } else { 3.0 };
+        let q = (2f32.powf(bw / 2.0) / (2f32.powf(bw) - 1.0)).clamp(0.5, max_q);
         let gain = (-e[i]).clamp(-12.0, 6.0);
         // a dip already filled as far as allowed: leave it and go on with the rest, rather than stack boosts
         if e[i] < 0.0 && filters.iter().any(|p| p.gain > 0.0 && (p.freq / pts[i].0).log2().abs() < 0.5) {
