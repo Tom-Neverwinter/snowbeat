@@ -13,7 +13,7 @@ mod jni_glue {
     use android_activity::AndroidApp;
     use jni::EnvUnowned;
     use jni::errors::{Error, ThrowRuntimeExAndDefault};
-    use jni::objects::{JClass, JObject, JString};
+    use jni::objects::{JClass, JFloatArray, JObject, JString};
     use jni::sys::{jboolean, jbyte, jint, jlong};
     use player_core::decode;
     use player_core::engine::{Cmd, State};
@@ -363,6 +363,30 @@ mod jni_glue {
                 "skin" => core().load_skin(&name.try_to_string(env)?, &text.try_to_string(env)?),
                 _ => {}
             }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    /// `float[] roomSweep(int rate)`: the measuring sweep to play.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_carplayer_Native_roomSweep<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, rate: jint) -> JObject<'a> {
+        env.with_env(|env| -> Result<JObject<'a>, Error> {
+            let s = player_core::roomeq::sweep(rate.max(8000) as u32);
+            let arr = env.new_float_array(s.len())?;
+            arr.set_region(env, 0, &s)?;
+            Ok(arr.into())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    /// `void roomMeasured(float[] rec, int rate)`: the mic's recording of the sweep.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_carplayer_Native_roomMeasured<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, rec: JFloatArray<'a>, rate: jint) {
+        env.with_env(|env| -> Result<(), Error> {
+            let mut buf = vec![0f32; rec.len(env)?];
+            rec.get_region(env, 0, &mut buf)?;
+            core().room_measured(&buf, rate.max(8000) as u32);
             Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>()

@@ -90,6 +90,8 @@ pub struct CoreContext {
     pub car_profile_active: AtomicBool,
     /// Where the sound goes, for the format line: device, and for Bluetooth the codec (from Android).
     pub output_desc: Mutex<String>,
+    /// The last room/car measurement and the correction fitted to it, for the graph.
+    pub room: Mutex<Option<(player_core::roomeq::Response, player_core::dsp::ParametricEq)>>,
     /// Bumped when a cover changes by hand, so the UI reloads the one it shows.
     art_epoch: AtomicU64,
     /// A message for the UI's toast from another thread (e.g. the result of a delete).
@@ -230,6 +232,7 @@ impl CoreContext {
             art_epoch: AtomicU64::new(0),
             car_profile_active: AtomicBool::new(false),
             output_desc: Mutex::new(String::new()),
+            room: Mutex::new(None),
             last_rating: Mutex::new(None),
             notice: Mutex::new(None),
             share: Mutex::new(None),
@@ -579,6 +582,29 @@ impl CoreContext {
     fn peq_key(&self) -> String {
         let kind = player_core::library::OUTPUT.lock().unwrap().clone();
         if kind.is_empty() { "peq".into() } else { format!("peq:{kind}:{}", self.output_name()) }
+    }
+
+    /// A recording of [`player_core::roomeq::sweep`] from the mic: fits a correction for the output in use, uses it,
+    /// and writes it (Equalizer APO filters) and the measurement (for REW) next to the music.
+    pub fn room_measured(&self, rec: &[f32], rate: u32) {
+        use player_core::roomeq;
+        let resp = match roomeq::response(rec, rate) {
+            Ok(r) => r,
+            Err(e) => return self.notify(e),
+        };
+        let dev = self.output_name();
+        let name = format!("{} measured", if dev.is_empty() { "Room" } else { &dev });
+        let p = roomeq::fit(&resp, &name);
+        let text = roomeq::to_apo(&p);
+        let file = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
+        let dir = self.music_dir.lock().unwrap().clone();
+        let saved = std::fs::write(dir.join(format!("{file} ParametricEQ.txt")), &text)
+            .and_then(|_| std::fs::write(dir.join(format!("{file} measurement.txt")), roomeq::to_rew(&resp)));
+        self.load_parametric(&format!("{name}.txt"), &text);
+        *self.room.lock().unwrap() = Some((resp, p));
+        if let Err(e) = saved {
+            self.notify(format!("{name} is in use, but the files couldn't be saved ({e})"));
+        }
     }
 
     /// Turns the correction off for the output in use (other devices keep theirs).
@@ -6875,10 +6901,24 @@ impl PlayerApp {
                             Err(e) => self.show_toast(format!("Put it at {} ({e})", f.display()), None),
                         }
                     }
+                    if ui
+                        .small_button("Measure…")
+                        .on_hover_text(
+                            "Plays a 5-second sweep and listens with the phone's mic, then fits a correction like REW does. \
+                             Put the phone where your head is, volume at a normal listening level, engine and fan off.",
+                        )
+                        .clicked()
+                        && !self.core.platform_call("measureRoom", String::new())
+                    {
+                        self.show_toast("Measuring needs the phone's microphone", None);
+                    }
                     if self.core.engine.parametric_name().is_some() && ui.small_button("Off").clicked() {
                         self.core.clear_parametric();
                     }
                 });
+                if let Some((resp, fit)) = self.core.room.lock().unwrap().clone() {
+                    room_graph(ui, &resp, &fit, &p);
+                }
                 let mut custom = self.core.engine.custom_bands();
                 let had = custom.clone();
                 ui.horizontal_wrapped(|ui| {
@@ -8522,6 +8562,27 @@ pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+
+/// The measurement (grey), the target (faint) and the result with the correction (ice), 20 Hz–20 kHz, ±15 dB.
+fn room_graph(ui: &mut Ui, resp: &player_core::roomeq::Response, fit: &player_core::dsp::ParametricEq, p: &Palette) {
+    use player_core::roomeq::{filter_db, target};
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 130.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, p.hairline), egui::StrokeKind::Inside);
+    let at = |f: f32, db: f32| {
+        egui::pos2(rect.left() + rect.width() * (f / 20.0).log2() / 1000f32.log2(), rect.center().y - rect.height() / 2.0 * (db / 15.0).clamp(-1.0, 1.0))
+    };
+    for f in [100.0, 1000.0, 10_000.0] {
+        painter.line_segment([at(f, 15.0), at(f, -15.0)], egui::Stroke::new(1.0, p.hairline));
+        painter.text(at(f, -15.0), egui::Align2::LEFT_BOTTOM, if f < 1000.0 { "100" } else if f < 10_000.0 { "1k" } else { "10k" }, FontId::proportional(10.0), p.text_muted);
+    }
+    let line = |pts: Vec<egui::Pos2>, c: Color32, w: f32| painter.add(egui::Shape::line(pts, egui::Stroke::new(w, c)));
+    line(resp.iter().map(|&(f, _)| at(f, target(f))).collect(), p.hairline, 2.0);
+    line(resp.iter().map(|&(f, db)| at(f, db)).collect(), p.text_muted, 1.0);
+    line(resp.iter().map(|&(f, db)| at(f, db + fit.filters.iter().map(|x| filter_db(x, f)).sum::<f32>())).collect(), p.ice, 1.5);
+    ui.label(RichText::new(format!("Measured (grey), corrected (blue) with {} filters, target (faint)", fit.filters.len())).size(11.0).color(p.text_muted));
 }
 
 #[cfg(test)]

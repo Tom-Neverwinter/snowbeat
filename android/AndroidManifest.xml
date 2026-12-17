@@ -30,6 +30,8 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- "Nearby devices": the Bluetooth codec on the format line (#234), asked only when that option is turned on -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- the room/car measurement: the phone's mic hears a sweep (only while measuring) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Settings → Last.fm → "Tell scrobbler apps what's playing": the apps the broadcasts go to -->
     <queries>
         <package android:name="com.adam.aslfms" />

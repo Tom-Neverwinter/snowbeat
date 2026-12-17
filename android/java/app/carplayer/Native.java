@@ -72,6 +72,10 @@ final class Native {
     /** A text file the user picked: kind says what for ("peq": an AutoEQ ParametricEQ.txt). */
     static native void textPicked(String kind, String name, String text);
     static native void soundFontPicked(String name, String path);
+    /** The sweep to play for a room/car measurement. */
+    static native float[] roomSweep(int rate);
+    /** The mic's recording of that sweep: a correction is fitted for the output in use. */
+    static native void roomMeasured(float[] rec, int rate);
 
     /** Imports the Last.fm CSVs copied into this folder (then removes it). */
     static native void importLastfm(String dir);

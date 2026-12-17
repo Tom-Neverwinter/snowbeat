@@ -22,6 +22,7 @@ pub mod mediacodec;
 pub mod lyrics;
 pub mod musicbrainz;
 pub mod playlist;
+pub mod roomeq;
 pub mod tagwrite;
 pub mod update;
 pub mod voice;

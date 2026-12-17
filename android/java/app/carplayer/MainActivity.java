@@ -149,6 +149,65 @@ public class MainActivity extends NativeActivity {
 
     /** The floating remote and the lock-screen pop-up need "Display over other apps": its settings page, if not yet allowed. */
     private static final int BT_PERMISSION = 77;
+    private static final int MIC_PERMISSION = 78;
+
+    /** Called from Rust: measures the room/car (asks for the mic first). */
+    public void measureRoom(String unused) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);
+            return;
+        }
+        new Thread(this::measure, "measure").start();
+    }
+
+    /** Plays the sweep on whatever the music plays on (the car over Bluetooth) and records it with the phone's own mic. */
+    private void measure() {
+        final int rate = 48000;
+        Native.cmd(1, 0); // pause the music
+        Native.notice("Measuring: keep quiet for 8 seconds…");
+        float[] sweep = Native.roomSweep(rate);
+        float[] out = new float[rate / 5 + sweep.length + rate];
+        System.arraycopy(sweep, 0, out, rate / 5, sweep.length);
+        float[] rec = new float[out.length + rate]; // and a second more: Bluetooth's delay
+        android.media.AudioRecord r = null;
+        android.media.AudioTrack t = null;
+        try {
+            android.media.AudioManager am = getSystemService(android.media.AudioManager.class);
+            // raw mic, no noise suppression or auto gain, where the phone offers it
+            int src = "true".equals(am.getProperty(android.media.AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED))
+                    ? android.media.MediaRecorder.AudioSource.UNPROCESSED : android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION;
+            r = new android.media.AudioRecord.Builder().setAudioSource(src)
+                    .setAudioFormat(new android.media.AudioFormat.Builder().setEncoding(android.media.AudioFormat.ENCODING_PCM_FLOAT)
+                            .setSampleRate(rate).setChannelMask(android.media.AudioFormat.CHANNEL_IN_MONO).build())
+                    .setBufferSizeInBytes(rate * 4).build();
+            // the phone's mic, never the car's or a headset's
+            for (android.media.AudioDeviceInfo d : am.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS)) {
+                if (d.getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC) r.setPreferredDevice(d);
+            }
+            t = new android.media.AudioTrack.Builder()
+                    .setAudioAttributes(new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setAudioFormat(new android.media.AudioFormat.Builder().setEncoding(android.media.AudioFormat.ENCODING_PCM_FLOAT)
+                            .setSampleRate(rate).setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO).build())
+                    .setTransferMode(android.media.AudioTrack.MODE_STATIC).setBufferSizeInBytes(out.length * 4).build();
+            t.write(out, 0, out.length, android.media.AudioTrack.WRITE_BLOCKING);
+            r.startRecording();
+            t.play();
+            int got = 0;
+            while (got < rec.length) {
+                int n = r.read(rec, got, rec.length - got, android.media.AudioRecord.READ_BLOCKING);
+                if (n <= 0) break;
+                got += n;
+            }
+            Native.roomMeasured(rec, rate);
+        } catch (Throwable e) {
+            android.util.Log.w("carplayer", "measure", e);
+            Native.notice("Couldn't measure: " + e.getMessage());
+        } finally {
+            if (t != null) t.release();
+            if (r != null) r.release();
+        }
+    }
 
     /** The format line wants the Bluetooth codec, which Android only tells apps with "Nearby devices". */
     public void requestBluetooth(String unused) {
@@ -679,6 +738,11 @@ public class MainActivity extends NativeActivity {
                 Native.notice("To share music, allow Snowbeat on the local network: Permissions → Nearby devices / Local network");
                 startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
             }
+            return;
+        }
+        if (code == MIC_PERMISSION) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) measureRoom("");
+            else Native.notice("Measuring needs the microphone");
             return;
         }
         if (code == BT_PERMISSION) { // the format line's Bluetooth codec, not the music folder
