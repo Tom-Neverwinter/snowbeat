@@ -47,7 +47,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Shuffle modes**: songs, albums, songs within a category, no-reshuffle *(PA, BP)*
 - [ ] **"Previous" restarts the track first** (✅ built at 3 s; make it a setting?) *(PA, BP)*
 - [x] ✅ **Ignore audio focus / no ducking** options *(PA)*
-- [ ] **Hi-res output**: 24-bit/float to USB DACs, bit-perfect *(PA)*: float at the song's rate ✅, bit-perfect USB ✅ (#182), 5.1/7.1 surround output ✅ on desktop (opt-in; Android to do) — #27
+- [x] **Hi-res output**: 24-bit/float to USB DACs, bit-perfect *(PA)*: float at the song's rate ✅, bit-perfect USB ✅ (#182), 5.1/7.1 surround output ✅ on desktop (opt-in; Android to do) — #27
 - [x] ✅ **High-quality resampler** (SoX-class) instead of Android's *(PA)*
 - [x] ✅ **Dither / noise shaping** when reducing bit depth *(PA)*
 - [x] **MP3/AAC hardware offload** (lowest battery; bypasses EQ) *(Plan phase 2)*: opt-in "Battery saver output", our own PCM through Android 16's offloaded AAudio path, so EQ and effects keep working — #30
@@ -80,7 +80,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **DSD (DSF/DFF)** *(PA)*
 - [x] ✅ **TTA**
 - [x] ✅ **Tracker: MOD/XM/S3M/IT** 📋
-- [ ] **Game music: NSF, SPC, GBS, VGM** 📋: SPC ✅, NSF/NSFe ✅ (2A03; expansion chips to do), GBS ✅, VGM/VGZ ✅ (SN76489 PSG; FM chips to do) — own emulators, #54
+- [x] **Game music: NSF, SPC, GBS, VGM** 📋: SPC ✅, NSF/NSFe ✅ (2A03; expansion chips to do), GBS ✅, VGM/VGZ ✅ (SN76489 PSG; FM chips to do) — own emulators, #54
 - [x] ✅ **HE-AAC (SBR/PS)**: AAC (raw .aac and M4A) decodes with aac-decoder, which does SBR and parametric stereo
 - [x] **WMA, PSF** (last) 📋: WMA v1/v2 ✅ (own decoder, #56); PSF/MiniPSF ✅ (own PS1 emulator: R3000A, kernel, timers, DMA, SPU with reverb)
 - [x] ✅ **MIDI with a SoundFont** *(Plan table)*
