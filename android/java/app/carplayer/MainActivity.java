@@ -157,17 +157,20 @@ public class MainActivity extends NativeActivity {
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);
             return;
         }
-        new Thread(this::measure, "measure").start();
+        if (measuring.compareAndSet(false, true)) new Thread(this::measure, "measure").start();
     }
+
+    private final java.util.concurrent.atomic.AtomicBoolean measuring = new java.util.concurrent.atomic.AtomicBoolean();
 
     /** Plays the sweep on whatever the music plays on (the car over Bluetooth) and records it with the phone's own mic. */
     private void measure() {
         final int rate = 48000;
         Native.cmd(1, 0); // pause the music
-        Native.notice("Measuring: keep quiet for 8 seconds…");
+        Native.notice("Measuring: keep quiet for 9 seconds…");
         float[] sweep = Native.roomSweep(rate);
-        float[] out = new float[rate / 5 + sweep.length + rate];
-        System.arraycopy(sweep, 0, out, rate / 5, sweep.length);
+        // a second of silence first: a sleeping Bluetooth link or a car fading in would otherwise eat the bass
+        float[] out = new float[rate + sweep.length + rate];
+        System.arraycopy(sweep, 0, out, rate, sweep.length);
         float[] rec = new float[out.length + rate]; // and a second more: Bluetooth's delay
         android.media.AudioRecord r = null;
         android.media.AudioTrack t = null;
@@ -189,16 +192,19 @@ public class MainActivity extends NativeActivity {
                             .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
                     .setAudioFormat(new android.media.AudioFormat.Builder().setEncoding(android.media.AudioFormat.ENCODING_PCM_FLOAT)
                             .setSampleRate(rate).setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setTransferMode(android.media.AudioTrack.MODE_STATIC).setBufferSizeInBytes(out.length * 4).build();
-            t.write(out, 0, out.length, android.media.AudioTrack.WRITE_BLOCKING);
+                    .setTransferMode(android.media.AudioTrack.MODE_STREAM).setBufferSizeInBytes(rate * 4).build();
             r.startRecording();
             t.play();
+            final android.media.AudioTrack track = t;
+            Thread writer = new Thread(() -> track.write(out, 0, out.length, android.media.AudioTrack.WRITE_BLOCKING), "sweep");
+            writer.start();
             int got = 0;
             while (got < rec.length) {
                 int n = r.read(rec, got, rec.length - got, android.media.AudioRecord.READ_BLOCKING);
                 if (n <= 0) break;
                 got += n;
             }
+            writer.join();
             Native.roomMeasured(rec, rate);
         } catch (Throwable e) {
             android.util.Log.w("carplayer", "measure", e);
@@ -206,6 +212,7 @@ public class MainActivity extends NativeActivity {
         } finally {
             if (t != null) t.release();
             if (r != null) r.release();
+            measuring.set(false);
         }
     }
 

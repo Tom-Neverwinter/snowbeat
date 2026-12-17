@@ -40,8 +40,12 @@ pub type Response = Vec<(f32, f32)>;
 
 /// The response from a recording of [`sweep`] (any delay, e.g. Bluetooth's), or why it can't be measured.
 pub fn response(rec: &[f32], rate: u32) -> Result<Response, String> {
-    if rec.iter().fold(0f32, |m, x| m.max(x.abs())) < 0.002 {
+    let loudest = rec.iter().fold(0f32, |m, x| m.max(x.abs()));
+    if loudest < 0.002 {
         return Err("The mic didn't hear the sweep: turn the volume up and try again".into());
+    }
+    if loudest > 0.98 {
+        return Err("Too loud for the mic: turn the volume down a little and try again".into());
     }
     let s = sweep(rate);
     let n = (rec.len() + s.len()).next_power_of_two();
@@ -126,11 +130,13 @@ pub fn filter_db(p: &ParamFilter, f: f32) -> f32 {
 pub fn fit(resp: &Response, name: &str) -> ParametricEq {
     let pts: Vec<(f32, f32)> = resp.iter().copied().filter(|p| (FIT_LO..=FIT_HI).contains(&p.0)).collect();
     let mut filters: Vec<ParamFilter> = Vec::new();
+    // points given up on: a dip already boosted as far as allowed (a cancellation no boost fixes)
+    let mut skip = vec![false; pts.len()];
     let err = |fs: &[ParamFilter]| -> Vec<f32> { pts.iter().map(|&(f, db)| db + fs.iter().map(|p| filter_db(p, f)).sum::<f32>() - target(f)).collect() };
     while filters.len() < 10 {
         let e = err(&filters);
         let score = |x: f32| if x > 0.0 { x } else { -x * 0.5 };
-        let Some(i) = (0..e.len()).max_by(|&a, &b| score(e[a]).total_cmp(&score(e[b]))) else { break };
+        let Some(i) = (0..e.len()).filter(|&j| !skip[j]).max_by(|&a, &b| score(e[a]).total_cmp(&score(e[b]))) else { break };
         if score(e[i]) < 1.0 {
             break;
         }
@@ -140,9 +146,10 @@ pub fn fit(resp: &Response, name: &str) -> ParametricEq {
         let bw = (pts[hi].0 / pts[lo].0).log2().max(1.0 / 12.0);
         let q = (2f32.powf(bw / 2.0) / (2f32.powf(bw) - 1.0)).clamp(0.5, if e[i] < 0.0 { 2.0 } else { 8.0 });
         let gain = (-e[i]).clamp(-12.0, 6.0);
-        // a dip already filled as far as allowed: stop rather than stack boosts on it
-        if filters.iter().any(|p| p.gain >= 6.0 && (p.freq / pts[i].0).log2().abs() < 0.25) {
-            break;
+        // a dip already filled as far as allowed: leave it and go on with the rest, rather than stack boosts
+        if e[i] < 0.0 && filters.iter().any(|p| p.gain > 0.0 && (p.freq / pts[i].0).log2().abs() < 0.5) {
+            pts.iter().enumerate().filter(|(_, p)| (p.0 / pts[i].0).log2().abs() < 0.5).for_each(|(j, _)| skip[j] = true);
+            continue;
         }
         filters.push(ParamFilter { kind: 'P', freq: pts[i].0, gain, q });
     }
@@ -215,5 +222,21 @@ mod tests {
         assert!(to_rew(&resp).lines().count() > 200);
 
         assert!(response(&vec![0.0; 48_000 * 7], 48_000).is_err(), "silence");
+        let mut clipped = rec.clone();
+        clipped[1000] = 1.0;
+        assert!(response(&clipped, 48_000).is_err(), "a clipping mic");
+    }
+
+    #[test]
+    fn a_deep_null_does_not_stop_the_other_corrections() {
+        // a −20 dB cancellation at 150 Hz, then peaks above it that must still be cut
+        let pts: Response = (0..240).map(|i| F1 * 2f32.powf(i as f32 / 24.0)).map(|f| {
+            let bump = |c: f32, db: f32, w: f32| db * (-((f / c).log2() / w).powi(2)).exp();
+            (f, target(f) + bump(150.0, -20.0, 0.08) + bump(1200.0, 7.0, 0.3) + bump(4000.0, 6.0, 0.3))
+        }).collect();
+        let p = fit(&pts, "x");
+        let left = |f: f32| pts.iter().min_by(|a, b| (a.0 - f).abs().total_cmp(&(b.0 - f).abs())).map(|&(f, db)| db + p.filters.iter().map(|x| filter_db(x, f)).sum::<f32>() - target(f)).unwrap();
+        assert!(left(1200.0).abs() < 2.0 && left(4000.0).abs() < 2.0, "peaks left: {:.1} {:.1}", left(1200.0), left(4000.0));
+        assert!(p.filters.iter().filter(|f| (f.freq / 150.0).log2().abs() < 0.5 && f.gain > 0.0).count() <= 1, "boosts stacked in the null");
     }
 }
