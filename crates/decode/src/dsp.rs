@@ -301,6 +301,8 @@ pub struct Dsp {
     /// Headphone correction (AutoEQ parametric), its filters built for `rate`.
     param: Option<ParametricEq>,
     param_filters: Vec<Biquad>,
+    /// `param_filters` are built for the current correction and rate (some may be left out: above 0.45 × rate)
+    param_built: bool,
     /// The spectrum at the EQ's bands, measured only while someone looks (asked within the last second).
     analyzer: Vec<Biquad>,
     levels: [f32; 10],
@@ -322,6 +324,7 @@ impl Default for Dsp {
             reverb: None,
             param: None,
             param_filters: Vec::new(),
+            param_built: false,
             analyzer: Vec::new(),
             levels: [0.0; 10],
             asked: None,
@@ -360,6 +363,7 @@ impl Dsp {
     pub fn set_parametric(&mut self, p: Option<ParametricEq>) {
         self.param = p;
         self.param_filters.clear();
+        self.param_built = false;
     }
 
     pub fn parametric(&self) -> Option<&ParametricEq> {
@@ -369,7 +373,9 @@ impl Dsp {
     fn process_param(&mut self, o: &mut [f32]) {
         let Some(p) = &self.param else { return };
         let rate = self.rate as f32;
-        if self.param_filters.len() != p.filters.len() {
+        // not by count: a filter left out above 0.45 × rate would rebuild them, state lost, every buffer
+        if !self.param_built {
+            self.param_built = true;
             self.param_filters = p
                 .filters
                 .iter()
@@ -417,6 +423,7 @@ impl Dsp {
             }
             self.analyzer.clear();
             self.param_filters.clear();
+            self.param_built = false;
             self.filters.clear(); // old state is for another rate
             self.rebuild();
         }
@@ -875,7 +882,7 @@ impl ParametricEq {
             let after = |key: &str| w.iter().position(|x| *x == key).and_then(|i| w.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
             let (Some(freq), Some(gain)) = (after("Fc"), after("Gain")) else { continue };
             let q = after("Q").unwrap_or(if kind == 'P' { 1.0 } else { 0.0 });
-            filters.push(ParamFilter { kind, freq, gain: gain.clamp(-24.0, 24.0), q: q.clamp(0.0, 20.0) });
+            filters.push(ParamFilter { kind, freq, gain: gain.clamp(-24.0, 24.0), q: q.clamp(if kind == 'P' { 0.05 } else { 0.0 }, 20.0) }); // a peak at Q 0 divides by zero
         }
         (!filters.is_empty()).then(|| ParametricEq { name: name.to_string(), preamp: preamp.clamp(-30.0, 12.0), filters })
     }
@@ -1111,4 +1118,27 @@ fn custom_bands_spread_evenly_and_boost_their_own_frequency() {
     };
     assert!(rms(1600.0, Some(c.clone())) > rms(1600.0, None) * 3.0);
     assert!((rms(100.0, Some(c)) / rms(100.0, None) - 1.0).abs() < 0.1);
+}
+
+/// A correction with a filter too high for the rate (left out) still keeps its filters' state between buffers.
+#[cfg(test)]
+#[test]
+fn parametric_keeps_state_when_a_filter_is_left_out() {
+    let eq = ParametricEq {
+        name: "t".into(),
+        preamp: 0.0,
+        filters: vec![ParamFilter { kind: 'P', freq: 100.0, gain: -12.0, q: 2.0 }, ParamFilter { kind: 'P', freq: 11_800.0, gain: 2.0, q: 2.0 }],
+    };
+    let tone: Vec<f32> = (0..22_050).flat_map(|i| { let v = 0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / 22_050.0).sin(); [v, v] }).collect();
+    let run = |block: usize| {
+        let mut d = Dsp::default();
+        d.set_rate(22_050);
+        d.set_parametric(Some(eq.clone()));
+        let mut out = tone.clone();
+        out.chunks_mut(block * 2).for_each(|c| d.process(c));
+        out
+    };
+    let (whole, blocks) = (run(22_050), run(512));
+    let diff = whole.iter().zip(&blocks).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(diff < 1e-4, "{diff}");
 }

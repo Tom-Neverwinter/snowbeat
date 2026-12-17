@@ -10,9 +10,10 @@ use std::f32::consts::TAU;
 const F1: f32 = 20.0;
 const F2: f32 = 20_000.0;
 const SWEEP_SECS: f32 = 5.0;
-/// Below and above this the phone's own mic (uncalibrated) isn't trusted, so nothing is corrected there.
+/// Below and above this the phone's own mic (uncalibrated) isn't trusted, so nothing is corrected there: Android only
+/// asks phones for a raw mic that is reasonably flat to about 7 kHz.
 const FIT_LO: f32 = 40.0;
-const FIT_HI: f32 = 12_000.0;
+const FIT_HI: f32 = 8_000.0;
 
 /// What to play: a second of silence (a sleeping Bluetooth link or a car fading in would otherwise eat the start,
 /// the bass, and it's what the room sounds like without the sweep), the sweep, then a second for the room's decay.
@@ -68,33 +69,49 @@ pub fn response(rec: &[f32], rate: u32) -> Result<Response, String> {
     let s = chirp(rate);
     let n = (rec.len() + s.len()).next_power_of_two();
     let pad = |x: &[f32]| -> Vec<(f32, f32)> { x.iter().map(|&v| (v, 0.0)).chain(std::iter::repeat((0.0, 0.0))).take(n).collect() };
-    let (mut sp, mut rp) = (pad(&s), pad(rec));
+    let mut sp = pad(&s);
     fft(&mut sp);
-    fft(&mut rp);
-    // regularised division R/S: outside the sweep's band |S| is tiny and would only amplify noise
-    let eps = 1e-3 * sp.iter().fold(0f32, |m, c| m.max(c.0 * c.0 + c.1 * c.1));
-    let mut h: Vec<(f32, f32)> = sp
-        .iter()
-        .zip(&rp)
-        .map(|(s, r)| {
-            let d = s.0 * s.0 + s.1 * s.1 + eps;
-            ((r.0 * s.0 + r.1 * s.1) / d, (r.1 * s.0 - r.0 * s.1) / d)
-        })
-        .collect();
-    ifft(&mut h);
-    let ir: Vec<f32> = h.iter().map(|c| c.0).collect();
+    // R/S, regularised. Inside the sweep's band a plain division (the sweep's level falls 3 dB an octave, so one
+    // guard for all would be as big as the treble itself and read it several dB low); outside it |S| is tiny and
+    // dividing would only amplify noise, so there the guard is big
+    let big = 1e-3 * sp.iter().fold(0f32, |m, c| m.max(c.0 * c.0 + c.1 * c.1));
+    let in_band = |k: usize| {
+        let f = k.min(n - k) as f32 * rate as f32 / n as f32;
+        (F1..=F2).contains(&f)
+    };
+    let deconvolve = |x: &[f32]| -> Vec<f32> {
+        let mut rp = pad(x);
+        fft(&mut rp);
+        let mut h: Vec<(f32, f32)> = sp
+            .iter()
+            .zip(&rp)
+            .enumerate()
+            .map(|(k, (s, r))| {
+                let p = s.0 * s.0 + s.1 * s.1;
+                let d = if in_band(k) { p * 1.001 + 1e-30 } else { p + big };
+                ((r.0 * s.0 + r.1 * s.1) / d, (r.1 * s.0 - r.0 * s.1) / d)
+            })
+            .collect();
+        ifft(&mut h);
+        h.iter().map(|c| c.0).collect()
+    };
+    let ir = deconvolve(rec);
+    // the noise, put through the same: the quiet stretch before the sweep, repeated to the recording's length (the
+    // noise in the result comes from the whole recording, not only that stretch)
+    let quiet = &rec[r / 10..r * 7 / 10];
+    let noise_ir = deconvolve(&quiet.iter().cycle().take(rec.len()).copied().collect::<Vec<f32>>());
     // the direct sound is the peak; the sweep's distortion lands before it (at the end, circularly), so it's cut off
     let peak = (0..n / 2).max_by(|&a, &b| ir[a].abs().total_cmp(&ir[b].abs())).unwrap_or(0);
-    let noise = (ir[n / 2..n * 3 / 4].iter().map(|x| x * x).sum::<f32>() / (n / 4) as f32).sqrt();
+    let (pre, post) = (rate as usize / 1000, rate as usize * 3 / 10);
+    let noise = ((0..pre + post).map(|i| noise_ir[(peak + n - pre + i) % n].powi(2)).sum::<f32>() / (pre + post) as f32).sqrt();
     if ir[peak].abs() < noise * 30.0 {
         return Err("Too noisy to measure: switch the engine and fan off, keep quiet, and try again".into());
     }
-    // REW-style window: 1 ms before the peak, 300 ms after (the car's or room's reflections, not its noise)
-    let (pre, post) = (rate as usize / 1000, rate as usize * 3 / 10);
+    // REW-style window (`pre`, `post`): 1 ms before the peak, 300 ms after (the car's or room's reflections, not its noise)
     let m = 65_536usize.max((pre + post).next_power_of_two());
     let bin = rate as f32 / m as f32;
     // the windowed stretch of the IR from `at`, 1/6-octave smoothed (the mean power within ±1/12 octave), in dB
-    let smoothed = |at: usize| -> Vec<(f32, f32)> {
+    let smoothed = |ir: &[f32], at: usize| -> Vec<(f32, f32)> {
         let mut w = vec![(0.0, 0.0); m];
         for i in 0..pre + post {
             let g = if i < pre {
@@ -112,15 +129,16 @@ pub fn response(rec: &[f32], rate: u32) -> Result<Response, String> {
             .take_while(|&f| f <= F2)
             .map(|f| {
                 let (a, b) = ((f * 2f32.powf(-1.0 / 12.0) / bin).round() as usize, (f * 2f32.powf(1.0 / 12.0) / bin).round() as usize);
-                let (a, b) = (a.min(power.len() - 1), b.clamp(a + 1, power.len()));
+                let a = a.min(power.len() - 1);
+                let b = b.clamp(a + 1, power.len());
                 (f, 10.0 * (power[a..b].iter().sum::<f32>() / (b - a) as f32).max(1e-20).log10())
             })
             .collect()
     };
-    // the same window over a stretch with no sound in it: the noise floor; where the speaker barely rises above it
-    // (a phone's own speaker at 30 Hz, say) the "response" is only noise, so those points are left out
-    let floor = smoothed(peak + n / 2);
-    let mut out: Response = smoothed(peak).into_iter().zip(floor).filter(|(s, f)| s.1 > f.1 + 10.0).map(|(s, _)| s).collect();
+    // the same window over the noise alone: the noise floor; where the speaker barely rises above it (a phone's own
+    // speaker at 30 Hz, say, or a car's speaker under its engine) the "response" is only noise, so those points go
+    let floor = smoothed(&noise_ir, peak);
+    let mut out: Response = smoothed(&ir, peak).into_iter().zip(floor).filter(|(s, f)| s.1 > f.1 + 10.0).map(|(s, _)| s).collect();
     if out.iter().filter(|p| (200.0..=2000.0).contains(&p.0)).count() < 24 {
         return Err("Too noisy to measure: switch the engine and fan off, keep quiet, and try again".into());
     }
@@ -152,7 +170,7 @@ pub fn filter_db(p: &ParamFilter, f: f32) -> f32 {
     10.0 * (mag2(b) / mag2(d)).log10()
 }
 
-/// Up to 10 peaking filters that bring `resp` to [`target`] between 40 Hz and 12 kHz: peaks are cut fully (to −12
+/// Up to 10 peaking filters that bring `resp` to [`target`] between 40 Hz and 8 kHz: peaks are cut fully (to −12
 /// dB) but dips are filled only up to +6 dB, as REW does, since a deep dip is usually a cancellation no boost fixes.
 pub fn fit(resp: &Response, name: &str) -> ParametricEq {
     let pts: Vec<(f32, f32)> = resp.iter().copied().filter(|p| (FIT_LO..=FIT_HI).contains(&p.0)).collect();
@@ -166,7 +184,10 @@ pub fn fit(resp: &Response, name: &str) -> ParametricEq {
     let low = (0..=mid).rev().take_while(|&j| plays(j)).last().unwrap_or(mid);
     let high = (mid..pts.len()).take_while(|&j| plays(j)).last().unwrap_or(mid);
     let err = |fs: &[ParamFilter]| -> Vec<f32> { pts.iter().map(|&(f, db)| db + fs.iter().map(|p| filter_db(p, f)).sum::<f32>() - target(f)).collect() };
-    while filters.len() < 10 {
+    // a merge (below) adds no filter, so the steps are counted too
+    let mut steps = 0;
+    while filters.len() < 10 && steps < 40 {
+        steps += 1;
         let e = err(&filters);
         let score = |x: f32| if x > 0.0 { x } else { -x * 0.5 };
         let Some(i) = (0..e.len()).filter(|&j| !skip[j] && (e[j] > 0.0 || (low..=high).contains(&j))).max_by(|&a, &b| score(e[a]).total_cmp(&score(e[b]))) else { break };
@@ -185,6 +206,28 @@ pub fn fit(resp: &Response, name: &str) -> ParametricEq {
         // a dip already filled as far as allowed: leave it and go on with the rest, rather than stack boosts
         if e[i] < 0.0 && filters.iter().any(|p| p.gain > 0.0 && (p.freq / pts[i].0).log2().abs() < 0.5) {
             pts.iter().enumerate().filter(|(_, p)| (p.0 / pts[i].0).log2().abs() < 0.5).for_each(|(j, _)| skip[j] = true);
+            continue;
+        }
+        // boosts together never lift anything past +6 dB, however many there are
+        let lift = |g: f32| {
+            let new = ParamFilter { kind: 'P', freq: pts[i].0, gain: g, q };
+            resp.iter().map(|&(f, _)| filters.iter().chain([&new]).map(|p| filter_db(p, f)).sum::<f32>()).fold(0f32, f32::max)
+        };
+        let mut gain = gain;
+        while gain > 0.0 && lift(gain) > 6.0 {
+            gain -= 0.25;
+        }
+        if e[i] < 0.0 && gain < 1.0 {
+            pts.iter().enumerate().filter(|(_, p)| (p.0 / pts[i].0).log2().abs() < 0.5).for_each(|(j, _)| skip[j] = true);
+            continue;
+        }
+        // more cut where there's already a cut: deepen that one rather than spend a second filter on the same spot
+        if let Some(k) = filters.iter().position(|p| gain < 0.0 && p.gain < 0.0 && (p.freq / pts[i].0).log2().abs() < 1.0 / 48.0) {
+            let deeper = (filters[k].gain + gain).max(-12.0);
+            if deeper > filters[k].gain - 0.05 {
+                skip[i] = true;
+            }
+            filters[k].gain = deeper;
             continue;
         }
         filters.push(ParamFilter { kind: 'P', freq: pts[i].0, gain, q });
@@ -217,6 +260,95 @@ pub fn to_rew(resp: &Response) -> String {
 mod tests {
     use super::*;
     use crate::dsp::Dsp;
+
+    /// The sweep through `eq` at `rate`, 0.2 s late, with `noise` (white, its peak level) and optional low rumble.
+    fn recorded(eq: Option<ParametricEq>, rate: u32, noise: f32, rumble: f32) -> Vec<f32> {
+        let mut d = Dsp::default();
+        d.set_rate(rate);
+        d.set_parametric(eq);
+        let late = rate as usize / 5;
+        let mut buf: Vec<f32> = vec![0.0; late * 2];
+        buf.extend(sweep(rate).iter().flat_map(|&x| [x, x]));
+        buf.extend(vec![0.0; (rate as usize - late) * 2]);
+        d.process(&mut buf);
+        let mut seed = 3u32;
+        buf.chunks(2)
+            .enumerate()
+            .map(|(i, c)| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = i as f32 / rate as f32;
+                let hum = [31.0f32, 43.0, 57.0, 71.0].iter().map(|f| (TAU * f * t + f).sin()).sum::<f32>() / 4.0;
+                c[0] + noise * (seed as f32 / u32::MAX as f32 - 0.5) + rumble * hum
+            })
+            .collect()
+    }
+
+    /// A speaker with no faults measures flat across the fitted range, so nothing gets "corrected".
+    #[test]
+    fn a_flat_speaker_measures_flat() {
+        let resp = response(&recorded(None, 48_000, 1e-4, 0.0), 48_000).unwrap();
+        for &(f, db) in resp.iter().filter(|p| (FIT_LO..=FIT_HI).contains(&p.0)) {
+            assert!(db.abs() < 0.5, "{f:.0} Hz reads {db:.1} dB");
+        }
+        let eq = fit(&resp, "flat");
+        // only the house curve's own bass lift
+        assert!(eq.filters.iter().all(|p| p.gain <= 0.0 || p.freq < 300.0), "{:?}", eq.filters);
+    }
+
+    /// However many boosts, together they never lift any frequency past +6 dB (a car's woofers, turned up to make
+    /// up for the preamp, would get the rest).
+    #[test]
+    fn boosts_never_add_up_past_6_db() {
+        let resp: Response = (0..240).map(|i| 20.0 * 2f32.powf(i as f32 / 24.0)).filter(|&f| f <= 20_000.0).map(|f| (f, if f < 200.0 { target(f) - 10.0 } else { target(f) })).collect();
+        let eq = fit(&resp, "t");
+        let most = resp.iter().map(|&(f, _)| eq.filters.iter().map(|p| filter_db(p, f)).sum::<f32>()).fold(0f32, f32::max);
+        assert!(most <= 6.05, "{most:.1} dB with {:?}", eq.filters);
+        assert!(eq.preamp >= -6.05);
+    }
+
+    /// Engine rumble where the speaker plays almost no bass: the rumble isn't measured as the speaker's bass.
+    #[test]
+    fn rumble_isnt_taken_for_the_speaker() {
+        let no_bass = ParametricEq { name: "s".into(), preamp: 0.0, filters: vec![ParamFilter { kind: 'L', freq: 150.0, gain: -48.0, q: 0.0 }] };
+        let quiet = response(&recorded(Some(no_bass.clone()), 48_000, 1e-4, 0.0), 48_000).unwrap();
+        let loud = response(&recorded(Some(no_bass), 48_000, 1e-4, 0.003), 48_000).unwrap();
+        // what's kept under the rumble reads as the speaker does without it: the rumble isn't taken for the speaker
+        let wrong: Vec<_> = loud
+            .iter()
+            .filter_map(|&(f, db)| quiet.iter().find(|q| q.0 == f).map(|q| (f, db, q.1)))
+            .filter(|&(_, db, q)| (db - q).abs() > 3.0)
+            .collect();
+        assert!(wrong.is_empty(), "(Hz, with rumble, without): {wrong:?}");
+        assert!(loud.len() < quiet.len(), "the points the rumble covers are left out");
+    }
+
+    /// The Pixel's own speaker as measured on the phone (REW text): one filter per spot, boosts within +6 dB, and
+    /// none where the speaker can't play or the mic isn't trusted.
+    #[test]
+    fn the_pixel_speaker_measurement_fits_sensibly() {
+        let resp: Response = include_str!("../testdata/pixel-speaker-measurement.txt")
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace().map(|v| v.parse::<f32>());
+                Some((w.next()?.ok()?, w.next()?.ok()?))
+            })
+            .collect();
+        assert!(resp.len() > 150, "119 Hz to 20 kHz (the bass is under the fan)");
+        let eq = fit(&resp, "Pixel");
+        for (a, b) in eq.filters.iter().zip(eq.filters.iter().skip(1)) {
+            assert!((b.freq / a.freq).log2() > 1.0 / 48.0, "two filters on one spot: {:?}", eq.filters);
+        }
+        assert!(eq.filters.iter().all(|p| (FIT_LO..=FIT_HI).contains(&p.freq) && (p.gain <= 0.0 || p.freq > 140.0)), "{:?}", eq.filters);
+        assert!(eq.preamp >= -6.05, "{}", eq.preamp);
+    }
+
+    /// A low recording rate measures what it can instead of panicking.
+    #[test]
+    fn a_low_rate_does_not_panic() {
+        for rate in [8000, 11_025, 22_050] {
+            let _ = response(&recorded(None, rate, 1e-4, 0.0), rate);
+        }
+    }
 
     /// A phone speaker (measured on the Pixel): nothing below about 150 Hz. No boost goes there, so no headroom
     /// is spent on bass it can't play.

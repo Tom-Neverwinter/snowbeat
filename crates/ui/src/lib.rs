@@ -93,7 +93,10 @@ pub struct CoreContext {
     /// Decoder plug-ins the user added (the app's own folder, never shared storage).
     pub plugin_dir: PathBuf,
     /// The last room/car measurement and the correction fitted to it, for the graph.
-    pub room: Mutex<Option<(player_core::roomeq::Response, player_core::dsp::ParametricEq)>>,
+    /// (the output it was measured on, as [`Self::peq_key`], the measurement, the fit)
+    pub room: Mutex<Option<(String, player_core::roomeq::Response, player_core::dsp::ParametricEq)>>,
+    /// The output a measurement started on: a correction is only saved for the device it was measured on
+    room_for: Mutex<String>,
     /// Bumped when a cover changes by hand, so the UI reloads the one it shows.
     art_epoch: AtomicU64,
     /// A message for the UI's toast from another thread (e.g. the result of a delete).
@@ -241,6 +244,7 @@ impl CoreContext {
             car_profile_active: AtomicBool::new(false),
             output_desc: Mutex::new(String::new()),
             room: Mutex::new(None),
+            room_for: Mutex::new(String::new()),
             plugin_dir: data_dir.join("plugins"),
             last_rating: Mutex::new(None),
             notice: Mutex::new(None),
@@ -588,15 +592,31 @@ impl CoreContext {
     }
 
     /// The setting holding this device's correction ("peq:bt:Corolla"), or "peq" (every device) when not known.
-    fn peq_key(&self) -> String {
+    pub fn peq_key(&self) -> String {
         let kind = player_core::library::OUTPUT.lock().unwrap().clone();
         if kind.is_empty() { "peq".into() } else { format!("peq:{kind}:{}", self.output_name()) }
     }
 
     /// A recording of [`player_core::roomeq::sweep`] from the mic: fits a correction for the output in use, uses it,
     /// and writes it (Equalizer APO filters) and the measurement (for REW) next to the music.
+    /// Before measuring: which output this is for. False (with a notice) when it isn't known yet: a correction saved
+    /// then would apply to every device.
+    pub fn room_start(&self) -> bool {
+        let key = self.peq_key();
+        if key == "peq" {
+            self.notify("Play a song for a moment first, so Snowbeat knows which speaker it's measuring");
+            return false;
+        }
+        *self.room_for.lock().unwrap() = key;
+        true
+    }
+
     pub fn room_measured(&self, rec: &[f32], rate: u32) {
         use player_core::roomeq;
+        let started = std::mem::take(&mut *self.room_for.lock().unwrap());
+        if started != self.peq_key() {
+            return self.notify("The speaker changed during the measurement (Bluetooth connected or dropped): measure again");
+        }
         let resp = match roomeq::response(rec, rate) {
             Ok(r) => r,
             Err(e) => return self.notify(e),
@@ -610,7 +630,7 @@ impl CoreContext {
         let saved = std::fs::write(dir.join(format!("{file} ParametricEQ.txt")), &text)
             .and_then(|_| std::fs::write(dir.join(format!("{file} measurement.txt")), roomeq::to_rew(&resp)));
         self.load_parametric(&format!("{name}.txt"), &text);
-        *self.room.lock().unwrap() = Some((resp, p));
+        *self.room.lock().unwrap() = Some((started, resp, p));
         if let Err(e) = saved {
             self.notify(format!("{name} is in use, but the files couldn't be saved ({e})"));
         }
@@ -7003,6 +7023,7 @@ impl PlayerApp {
                              Put the phone where your head is, volume at a normal listening level, engine and fan off.",
                         )
                         .clicked()
+                        && self.core.room_start()
                         && !self.core.platform_call("measureRoom", String::new())
                     {
                         self.show_toast("Measuring needs the phone's microphone", None);
@@ -7011,7 +7032,8 @@ impl PlayerApp {
                         self.core.clear_parametric();
                     }
                 });
-                if let Some((resp, fit)) = self.core.room.lock().unwrap().clone() {
+                // the graph of the device in use only
+                if let Some((_, resp, fit)) = self.core.room.lock().unwrap().clone().filter(|r| r.0 == self.core.peq_key()) {
                     room_graph(ui, &resp, &fit, &p);
                 }
                 let mut custom = self.core.engine.custom_bands();

@@ -245,7 +245,8 @@ public class MainActivity extends NativeActivity {
                 got += n;
             }
             writer.join();
-            Native.roomMeasured(rec, rate);
+            // only what was recorded: a read that failed part way is "stopped early", not a quiet sweep
+            Native.roomMeasured(got == rec.length ? rec : java.util.Arrays.copyOf(rec, got), rate);
         } catch (Throwable e) {
             android.util.Log.w("carplayer", "measure", e);
             Native.notice("Couldn't measure: " + e.getMessage());
