@@ -2,6 +2,12 @@
 resolver = "3"
 members = ["crates/core", "crates/decode", "crates/encode", "crates/ui", "crates/android", "crates/plugin-example"]
 
+# the tests convert songs: unoptimised, these take a minute
+[profile.dev.package]
+chelys-aac.opt-level = 3
+chelys-mp3.opt-level = 3
+player-encode.opt-level = 3
+
 [profile.release]
 lto = true
 codegen-units = 1
@@ -10,3 +16,6 @@ codegen-units = 1
 # and a later Activity in the same process may start a new one (#229)
 [patch.crates-io]
 winit = { path = "vendor/winit" }
+# chelys-mp3 0.0.4 with joint stereo's two channels switching blocks together (see "Snowbeat patch"): Symphonia, which
+# plays our MP3s, drops every frame where they differ
+chelys-mp3 = { path = "vendor/chelys-mp3" }

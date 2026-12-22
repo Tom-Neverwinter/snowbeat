@@ -1,8 +1,9 @@
 //! Multi-format audio encoders, a crate of their own so other projects can reuse them:
-//! - **MP3 (`.mp3`)**: LAME CBR/VBR (`192` / `256` / `320` kbps) with ID3v2.3 metadata and LAME gapless frame.
+//! - **MP3 (`.mp3`)**: pure-Rust CBR (`chelys-mp3`) with ID3v2.3 metadata and the gapless Info frame.
 //! - **M4A Apple Lossless (`.m4a`)**: pure-Rust compressing ALAC encoder (adaptive Rice + 4th-order LMS predictor)
 //!   inside an ISO-BMFF MP4 container with `udta/meta/ilst` iTunes metadata atoms.
-//! - **M4A AAC-LC (`.m4a`)**: Android only, through the phone's own encoder (MediaCodec), in the same container.
+//! - **M4A AAC-LC (`.m4a`)**: the phone's own encoder (MediaCodec) on Android, pure Rust (`chelys-aac`)
+//!   elsewhere, in the same container.
 //! - **FLAC (`.flac`)**: pure-Rust lossless FLAC (`flacenc`) with injected `VORBIS_COMMENT` metadata block & MD5.
 //! - **Opus (`.opus`, `.ogg`, `.caf`)**: pure-Rust RFC 6716 / RFC 7845 Opus (`opus-pure`) in Ogg and Apple CAF
 //!   containers with automatic 48 kHz resampling and sample-accurate gapless pre-skip/end-trim.
@@ -16,16 +17,17 @@ use std::path::{Path, PathBuf};
 
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
-#[cfg(feature = "mp3")]
-use mp3lame_encoder::{Bitrate, Builder as LameBuilder, DualPcm, FlushGap, Quality};
 use opus_pure::{
     Application, CafOpusWriter, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead, OpusTags,
 };
 
-#[cfg(target_os = "android")]
 mod aac;
+#[cfg(target_os = "android")]
+mod aac_android;
+mod resample;
 pub mod tta;
 mod tags;
+pub use resample::{StereoResampler, resample_stereo};
 pub use tags::Tags;
 use tta::{TtaFilter, TtaRice};
 
@@ -33,7 +35,6 @@ use tta::{TtaFilter, TtaRice};
 pub enum EncodeFormat {
     Mp3 { kbps: u32 },
     M4aAlac,
-    /// Android only: the phone's own encoder.
     M4aAac { kbps: u32 },
     Flac,
     Opus { kbps: u32 },
@@ -49,7 +50,6 @@ pub enum EncodeFormat {
 pub const ALL_PRESETS: &[EncodeFormat] = &[
     EncodeFormat::Mp3 { kbps: 320 },
     EncodeFormat::Mp3 { kbps: 192 },
-    #[cfg(target_os = "android")]
     EncodeFormat::M4aAac { kbps: 256 },
     EncodeFormat::M4aAlac,
     EncodeFormat::Flac,
@@ -176,15 +176,9 @@ pub fn encode_pcm_with_progress(
 
     let tmp = dst.with_extension(format!("{}.part", fmt.extension()));
     let res = match fmt {
-        #[cfg(feature = "mp3")]
         EncodeFormat::Mp3 { kbps } => encode_mp3(samples_stereo, rate, tags, &tmp, kbps, progress),
-        #[cfg(not(feature = "mp3"))]
-        EncodeFormat::Mp3 { .. } => Err("MP3 encoding needs player-encode's `mp3` feature (LAME)".to_string()),
         EncodeFormat::M4aAlac => encode_m4a_alac(samples_stereo, rate, tags, &tmp, progress),
-        #[cfg(target_os = "android")]
         EncodeFormat::M4aAac { kbps } => encode_m4a_aac(samples_stereo, rate, tags, &tmp, kbps, progress),
-        #[cfg(not(target_os = "android"))]
-        EncodeFormat::M4aAac { .. } => Err("AAC encoding uses Android's encoder; not available here".to_string()),
         EncodeFormat::Flac => encode_flac(samples_stereo, rate, tags, &tmp, progress),
         EncodeFormat::Opus { kbps } | EncodeFormat::OggOpus { kbps } => {
             encode_ogg_opus(samples_stereo, rate, tags, &tmp, kbps, progress)
@@ -210,7 +204,7 @@ pub fn encode_pcm_with_progress(
 }
 
 // =============================================================================
-// Shared DSP Helpers: Sample Quantization, Catmull-Rom Resampler & ID3v2.3 Writer
+// Shared DSP Helpers: Sample Quantization & ID3v2.3 Writer
 // =============================================================================
 
 thread_local! {
@@ -261,60 +255,6 @@ fn dither_turns_a_sub_lsb_tone_into_noise_not_silence() {
 #[inline]
 fn f32_to_i24(s: f32) -> i32 {
     (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32
-}
-
-/// High-quality 4-point Catmull-Rom cubic stereo resampler with simple anti-alias box prefilter when downsampling.
-pub fn resample_stereo(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if src_rate == dst_rate || samples.is_empty() {
-        return samples.to_vec();
-    }
-    let in_frames = samples.len() / 2;
-    let out_frames = ((in_frames as u64 * dst_rate as u64).div_ceil(src_rate as u64)).max(1) as usize;
-    let step = src_rate as f64 / dst_rate as f64;
-
-    // Anti-alias pre-lowpass when downsampling by > 1.25x (e.g. 88.2 / 96 / 176.4 kHz DSD -> 48 kHz)
-    let src: std::borrow::Cow<'_, [f32]> = if src_rate > dst_rate + dst_rate / 4 {
-        let radius = ((src_rate as usize) / (dst_rate as usize * 2)).clamp(1, 4);
-        let mut filt = vec![0.0f32; samples.len()];
-        let inv = 1.0 / (2 * radius + 1) as f32;
-        for i in 0..in_frames {
-            let (mut acc_l, mut acc_r) = (0.0f32, 0.0f32);
-            for d in -(radius as isize)..=(radius as isize) {
-                let idx = (i as isize + d).clamp(0, in_frames as isize - 1) as usize;
-                acc_l += samples[idx * 2];
-                acc_r += samples[idx * 2 + 1];
-            }
-            filt[i * 2] = acc_l * inv;
-            filt[i * 2 + 1] = acc_r * inv;
-        }
-        std::borrow::Cow::Owned(filt)
-    } else {
-        std::borrow::Cow::Borrowed(samples)
-    };
-
-    let sample_at = |idx: isize, ch: usize| -> f32 {
-        let clamped = idx.clamp(0, in_frames as isize - 1) as usize;
-        src[clamped * 2 + ch]
-    };
-
-    let mut out = Vec::with_capacity(out_frames * 2);
-    for o in 0..out_frames {
-        let pos = o as f64 * step;
-        let idx = pos.floor() as isize;
-        let t = (pos - idx as f64) as f32;
-        for ch in 0..2 {
-            let p0 = sample_at(idx - 1, ch);
-            let p1 = sample_at(idx, ch);
-            let p2 = sample_at(idx + 1, ch);
-            let p3 = sample_at(idx + 2, ch);
-            let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
-            let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
-            let c = -0.5 * p0 + 0.5 * p2;
-            let val = ((a * t + b) * t + c) * t + p1;
-            out.push(val.clamp(-1.0, 1.0));
-        }
-    }
-    out
 }
 
 /// Builds a compact ID3v2.3 tag (UTF-16LE with BOM for non-ASCII, ISO-8859-1 for pure ASCII) for MP3 and TTA.
@@ -373,11 +313,10 @@ fn build_id3v23(tags: &Tags) -> Vec<u8> {
 }
 
 // =============================================================================
-// 1. MP3 Encoder (`mp3lame-encoder` + ID3v2.3 + LAME Gapless Frame)
+// 1. MP3 Encoder (`chelys-mp3` + ID3v2.3 + gapless Info frame)
 // =============================================================================
 
 /// The nearest rate MP3 and AAC-LC both have.
-#[cfg(any(feature = "mp3", target_os = "android"))]
 fn nearest_lossy_rate(rate: u32) -> u32 {
     const VALID: [u32; 9] = [8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000];
     if VALID.contains(&rate) {
@@ -389,7 +328,22 @@ fn nearest_lossy_rate(rate: u32) -> u32 {
     }
 }
 
-#[cfg(feature = "mp3")]
+/// Gives `pcm` to an encoder in blocks, reporting progress. The encoders refuse NaN and infinity: those go in as silence.
+fn feed(pcm: &[f32], progress: Option<&dyn Fn(f32)>, mut encode: impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {
+    let mut clean = Vec::new();
+    let mut done = 0;
+    for block in pcm.chunks(16_384) {
+        clean.clear();
+        clean.extend(block.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
+        encode(&clean)?;
+        done += block.len();
+        if let Some(cb) = progress {
+            cb(0.50 + done as f32 / pcm.len() as f32 * 0.45);
+        }
+    }
+    Ok(())
+}
+
 fn encode_mp3(
     samples: &[f32],
     rate: u32,
@@ -407,67 +361,23 @@ fn encode_mp3(
         samples
     };
 
-    let brate = match kbps {
-        0..=140 => Bitrate::Kbps128,
-        141..=176 => Bitrate::Kbps160,
-        177..=210 => Bitrate::Kbps192,
-        211..=240 => Bitrate::Kbps224,
-        241..=288 => Bitrate::Kbps256,
-        _ => Bitrate::Kbps320,
-    };
-
-    let mut enc = LameBuilder::new()
-        .ok_or_else(|| "failed to initialize LAME MP3 encoder".to_string())?
-        .with_num_channels(2)
-        .map_err(|e| e.to_string())?
-        .with_sample_rate(mp3_rate)
-        .map_err(|e| e.to_string())?
-        .with_brate(brate)
-        .map_err(|e| e.to_string())?
-        .with_quality(Quality::Best)
-        .map_err(|e| e.to_string())?
-        .with_to_write_vbr_tag(true)
-        .map_err(|e| e.to_string())?
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let total_frames = pcm.len() / 2;
-    let mut mp3_audio = Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(total_frames));
-    const CHUNK_FRAMES: usize = 8192;
-    let mut left = Vec::with_capacity(CHUNK_FRAMES);
-    let mut right = Vec::with_capacity(CHUNK_FRAMES);
-
-    for (chunk_idx, block) in pcm.chunks(CHUNK_FRAMES * 2).enumerate() {
-        left.clear();
-        right.clear();
-        for &[l, r] in block.as_chunks::<2>().0 {
-            left.push(f32_to_i16(l));
-            right.push(f32_to_i16(r));
-        }
-        mp3_audio.reserve(mp3lame_encoder::max_required_buffer_size(left.len()));
-        enc.encode_to_vec(DualPcm { left: &left, right: &right }, &mut mp3_audio)
-            .map_err(|e| e.to_string())?;
-        if let Some(cb) = progress {
-            let done = ((chunk_idx + 1) * CHUNK_FRAMES).min(total_frames) as f32 / total_frames.max(1) as f32;
-            cb(0.50 + done * 0.45);
-        }
+    use chelys_mp3::{ChannelMode, Config, Encoder, Rate, bitrates};
+    // low sample rates have lower bitrates
+    let kbps = bitrates(mp3_rate).unwrap_or(&[]).iter().copied().min_by_key(|b| b.abs_diff(kbps)).unwrap_or(kbps);
+    let mode = ChannelMode::JointStereo { ms_stereo: true, intensity_stereo: false };
+    let mut enc = Encoder::new(Config::new(mp3_rate, mode, Rate::Constant { kbps }).info_tag(true)).map_err(|e| e.to_string())?;
+    let tag_len = enc.info_tag_len();
+    let mut mp3_audio: Vec<u8> = Vec::new();
+    feed(pcm, progress, |block| enc.encode_interleaved(block, &mut mp3_audio).map_err(|e| e.to_string()))?;
+    // the stream starts with a blank frame, for the delay and padding players trim, known only now
+    if let (Some(n), Some(tag)) = (tag_len, enc.finish(&mut mp3_audio).info_tag) {
+        mp3_audio[..n].copy_from_slice(&tag);
     }
-
-    mp3_audio.reserve(16_384);
-    enc.flush_to_vec::<FlushGap>(&mut mp3_audio).map_err(|e| e.to_string())?;
-
-    // `lame_tag_encode_to_vec` generates the standalone Xing/Info + LAME gapless delay/padding frame
-    // to be inserted between the ID3v2 header and the first encoded MP3 audio frame.
-    let mut lame_frame = Vec::with_capacity(enc.lame_tag_size().max(1024));
-    let _ = enc.lame_tag_encode_to_vec(&mut lame_frame);
 
     let id3 = build_id3v23(tags);
     let mut out = BufWriter::new(File::create(dst).map_err(|e| e.to_string())?);
     if !id3.is_empty() {
         out.write_all(&id3).map_err(|e| e.to_string())?;
-    }
-    if !lame_frame.is_empty() {
-        out.write_all(&lame_frame).map_err(|e| e.to_string())?;
     }
     out.write_all(&mp3_audio).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())
@@ -1132,7 +1042,6 @@ fn encode_m4a_alac(
     write_m4a(&packets, &pkt_frame_counts, rate, b"alac", &inner_alac, tags, None, dst)
 }
 
-#[cfg(target_os = "android")]
 fn encode_m4a_aac(
     samples: &[f32],
     rate: u32,
@@ -1149,8 +1058,7 @@ fn encode_m4a_aac(
     } else {
         samples
     };
-    let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();
-    let enc = aac::encode(&pcm, aac_rate, kbps, progress)?;
+    let enc = aac::encode(pcm, aac_rate, kbps, progress)?;
     let valid = (pcm.len() / 2) as u64;
     let pad = (enc.packets.len() as u64 * 1024).saturating_sub(enc.delay as u64 + valid) as u32;
     let max = enc.packets.iter().map(Vec::len).max().unwrap_or(0) as u32;
@@ -1160,7 +1068,6 @@ fn encode_m4a_aac(
 }
 
 /// MP4's `esds` box (ISO 14496-1 descriptors) for AAC with this AudioSpecificConfig.
-#[cfg(target_os = "android")]
 fn build_esds(config: &[u8], max_packet: u32, bits_per_sec: u32) -> Vec<u8> {
     // descriptor: tag, length, body (an AAC config is a few bytes, so every length fits in one byte)
     let desc = |tag: u8, body: &[u8]| [&[tag, body.len() as u8], body].concat();

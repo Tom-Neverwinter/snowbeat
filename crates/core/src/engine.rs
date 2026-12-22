@@ -304,6 +304,8 @@ impl Default for Shared {
     }
 }
 
+// shared with the converter
+pub use player_encode::StereoResampler;
 // the log hook lives in player-decode, so the decoders and the engine share it
 pub use player_decode::{log, set_log};
 
@@ -519,82 +521,6 @@ fn compute_gain(d: &Decoder, rg_mode: ReplayGainMode, album_ctx: bool, prevent_c
         peak.filter(|&p| p > 0.0).map_or(lin, |p| lin.min(1.0 / p))
     } else {
         lin
-    }
-}
-
-/// Streaming stereo resampler: windowed-sinc (32 taps, Blackman window, 512 table phases interpolated), low-passed
-/// below the lower Nyquist when going down so nothing folds back. Used to change a track's rate without reopening
-/// the output (crossfades, gapless across a rate change) and for the pitch shift. Holds back 16 input frames of
-/// lookahead, so the last ~0.3 ms of a stream stays inside.
-pub struct StereoResampler {
-    src_rate: u32,
-    dst_rate: u32,
-    /// Read position in `buf`, in input frames.
-    pos: f64,
-    /// Unconsumed input frames, starting with `HALF` frames of history.
-    buf: Vec<[f32; 2]>,
-    /// `PHASES + 1` rows of `TAPS` coefficients.
-    table: Vec<f32>,
-}
-
-const HALF: usize = 16;
-const TAPS: usize = HALF * 2;
-const PHASES: usize = 512;
-
-impl StereoResampler {
-    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
-        let (src_rate, dst_rate) = (src_rate.max(1), dst_rate.max(1));
-        // cutoff as a fraction of the input's Nyquist: a little under the lower of the two
-        let fc = (dst_rate as f64 / src_rate as f64).min(1.0) * 0.92;
-        let mut table = vec![0f32; (PHASES + 1) * TAPS];
-        for p in 0..=PHASES {
-            let frac = p as f64 / PHASES as f64;
-            let row = &mut table[p * TAPS..(p + 1) * TAPS];
-            let mut sum = 0.0;
-            for (k, c) in row.iter_mut().enumerate() {
-                // tap k sits at input frame (k - HALF + 1); distance from the output point
-                let x = k as f64 - (HALF - 1) as f64 - frac;
-                let sinc = if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * fc * x) };
-                let w = (x / HALF as f64).clamp(-1.0, 1.0);
-                let blackman = 0.42 + 0.5 * (std::f64::consts::PI * w).cos() + 0.08 * (2.0 * std::f64::consts::PI * w).cos();
-                *c = (fc * sinc * blackman) as f32;
-                sum += *c as f64;
-            }
-            // unity gain at DC for every phase
-            row.iter_mut().for_each(|c| *c = (*c as f64 / sum) as f32);
-        }
-        Self { src_rate, dst_rate, pos: (HALF - 1) as f64, buf: vec![[0.0; 2]; HALF - 1], table }
-    }
-
-    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
-        if self.src_rate == self.dst_rate {
-            return input.to_vec();
-        }
-        self.buf.extend(input.as_chunks::<2>().0.iter().copied());
-        let step = self.src_rate as f64 / self.dst_rate as f64;
-        let mut out = Vec::with_capacity(((input.len() / 2) as f64 / step) as usize * 2 + 4);
-        // each output needs HALF - 1 frames before its position and HALF after
-        while (self.pos as usize) + HALF < self.buf.len() {
-            let base = self.pos as usize;
-            let f = (self.pos - base as f64) * PHASES as f64;
-            let (p, t) = (f as usize, (f - f.floor()) as f32);
-            let (r0, r1) = (&self.table[p * TAPS..(p + 1) * TAPS], &self.table[(p + 1) * TAPS..(p + 2) * TAPS]);
-            let frames = &self.buf[base + 1 - HALF..base + 1 + HALF];
-            let (mut l, mut r) = (0f32, 0f32);
-            for k in 0..TAPS {
-                let c = r0[k] + (r1[k] - r0[k]) * t;
-                l += frames[k][0] * c;
-                r += frames[k][1] * c;
-            }
-            out.push(l.clamp(-1.0, 1.0));
-            out.push(r.clamp(-1.0, 1.0));
-            self.pos += step;
-        }
-        // keep only what later outputs can still reach
-        let drop = (self.pos as usize).saturating_sub(HALF - 1).min(self.buf.len());
-        self.buf.drain(..drop);
-        self.pos -= drop as f64;
-        out
     }
 }
 
@@ -857,12 +783,12 @@ impl Run {
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
             let c = if self.state == State::Playing {
-                // top the buffer (and any active crossfade lookahead window) up as fast as it drains; once full, look again in a while
+                // top the buffer (and any active crossfade lookahead window) up as fast as it drains; once full, look again in 200 ms
                 let wait = if self.dec.is_some() && (self.buffered() < self.ahead() || self.hold.len() < self.xfade_samples()) {
                     Duration::ZERO
                 } else {
-                    // offloaded: the audio chip holds seconds, so let the CPU sleep longer
-                    Duration::from_millis(if self.out.as_ref().is_some_and(|o| o.holds > 0) { 500 } else { 200 })
+                    // no longer than this: with the offloaded output, the position shown moves on only here
+                    Duration::from_millis(200)
                 };
                 let wait = self.check_ab().map_or(wait, |until_b| wait.min(until_b));
                 match rx.recv_timeout(wait) {
@@ -1536,7 +1462,7 @@ impl Run {
         if self.hold.len() > xfade_cap && buffered < ahead {
             let release = ((self.hold.len() - xfade_cap).min(ahead - buffered)) & !1;
             if release > 0 {
-                self.sh.buf.lock().unwrap().extend(self.hold.drain(..release));
+                move_samples(&mut self.hold, &mut self.sh.buf.lock().unwrap(), release);
                 self.pushed += (release / 2) as u64;
                 buffered += release;
             }
@@ -1556,7 +1482,7 @@ impl Run {
                         if self.hold.len() > xfade_cap && buffered < ahead {
                             let release = ((self.hold.len() - xfade_cap).min(ahead - buffered)) & !1;
                             if release > 0 {
-                                self.sh.buf.lock().unwrap().extend(self.hold.drain(..release));
+                                move_samples(&mut self.hold, &mut self.sh.buf.lock().unwrap(), release);
                                 self.pushed += (release / 2) as u64;
                             }
                         }
@@ -1576,7 +1502,7 @@ impl Run {
                     } else {
                         if !self.hold.is_empty() {
                             let n = self.hold.len() & !1;
-                            self.sh.buf.lock().unwrap().extend(self.hold.drain(..n));
+                            move_samples(&mut self.hold, &mut self.sh.buf.lock().unwrap(), n);
                             self.pushed += (n / 2) as u64;
                             self.hold.clear();
                         }
@@ -1595,7 +1521,7 @@ impl Run {
         } else if !self.hold.is_empty() && buffered < ahead {
             let n = (self.hold.len().min(ahead - buffered)) & !1;
             if n > 0 {
-                self.sh.buf.lock().unwrap().extend(self.hold.drain(..n));
+                move_samples(&mut self.hold, &mut self.sh.buf.lock().unwrap(), n);
                 self.pushed += (n / 2) as u64;
             }
         } else if buffered == 0 && self.hold.is_empty() && self.next.is_empty() {
@@ -2095,6 +2021,15 @@ struct Out {
     s: cpal::Stream,
 }
 
+/// The first `n` samples of `from`, onto the end of `to`: in blocks, as every sample of a crossfaded song comes by.
+fn move_samples(from: &mut VecDeque<f32>, to: &mut VecDeque<f32>, n: usize) {
+    let (first, rest) = from.as_slices();
+    let k = n.min(first.len());
+    to.extend(&first[..k]);
+    to.extend(&rest[..n - k]);
+    from.drain(..n);
+}
+
 /// The output's callback: hands it what is buffered, silence for the rest, and updates the 12-band level envelope.
 /// Mono fold, then balance: the far side fades out linearly while the near side stays at full level.
 pub fn channel_mix(o: &mut [f32], balance: f32, mono: bool) {
@@ -2123,9 +2058,11 @@ fn fill(sh: &Shared, o: &mut [f32]) {
         if n > 0 && n < o.len() {
             sh.dry.fetch_add(1, Relaxed);
         }
-        for (x, y) in o.iter_mut().zip(b.drain(..n)) {
-            *x = y;
-        }
+        let (first, rest) = b.as_slices();
+        let k = n.min(first.len());
+        o[..k].copy_from_slice(&first[..k]);
+        o[k..n].copy_from_slice(&rest[..n - k]);
+        b.drain(..n);
         o[n..].fill(0.0);
         sh.played.fetch_add((n / sh.out_ch.load(Relaxed)) as u64, Relaxed);
         n

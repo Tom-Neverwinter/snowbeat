@@ -217,7 +217,8 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Set a track as ringtone/notification sound** *(BP)*
 - [x] ✅ **Open the file location** / show file path *(BP)*
 - [x] ✅ **Split the encoders into their own crate** (`encode.rs`), so the SDR/trunking project can reuse them *(New)*
-- [x] ✅ **Convert to AAC (M4A 256 kbps)** with the phone's own encoder (MediaCodec) *(New)*: Android only, gapless and tagged; checked on the Pixel
+- [x] ✅ **Convert to AAC (M4A 256 kbps)** *(New)*: gapless and tagged; the phone's own encoder (MediaCodec) on Android, checked on the Pixel, and a pure-Rust one (chelys-aac) elsewhere
+- [x] ✅ **Convert to MP3 in pure Rust** (chelys-mp3, was LAME in C) *(New)*: about 2.6 times faster on the Pixel, level with LAME on music by a masking measure, and no more 26 ms of silence at the start
 
 ## 15. Left out by default (tick to bring back)
 - [ ] **Chromecast / casting**: outside your allowed integrations *(PA, BP)*

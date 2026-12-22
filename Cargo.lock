@@ -342,24 +342,31 @@ dependencies = [
 
 [[package]]
 name = "chelys-aac"
-version = "0.0.3"
+version = "0.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52b6c96d8e3df24e18ff4eb823232f150516fe1732964fc7a6f969a3fb4ab1d5"
+checksum = "ab7a7f145ed4ec6240e1784d9aab3abdd7aa2ff605181ff2674ed0bf02773a67"
 dependencies = [
  "chelys-core",
 ]
 
 [[package]]
 name = "chelys-core"
-version = "0.0.3"
+version = "0.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b08b4707d374f4bfe1bd8cfc9f07b338a46da62eb2d64f6778579a40928af6b5"
+checksum = "23c3bb9797b0e0134a081f6155fbac3d36ce11ebcada9e153f65a74a2a4c0d35"
+
+[[package]]
+name = "chelys-mp3"
+version = "0.0.4"
+dependencies = [
+ "chelys-core",
+]
 
 [[package]]
 name = "chelys-mp4"
-version = "0.0.3"
+version = "0.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30994c5f2612b3618010dc2b356de6e1e0d32b0905638a32bfa11e439c9e8b89"
+checksum = "e8d1088d4c8ada83654319acf1dd9c61713afa47e3558791bbd8ef4aff021f0a"
 dependencies = [
  "chelys-aac",
 ]
@@ -1725,24 +1732,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mp3lame-encoder"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a768064bbfe7e0853bda4d0fd9c2ee65e4642f9a4d085265a2a12702a8d30f78"
-dependencies = [
- "mp3lame-sys",
-]
-
-[[package]]
-name = "mp3lame-sys"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a01c8bcc75d256a40b8e3c8dfefbbebe704eef1615cab5025bf362ba2a55f0c0"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2365,8 +2354,9 @@ dependencies = [
 name = "player-encode"
 version = "0.1.0"
 dependencies = [
+ "chelys-aac",
+ "chelys-mp3",
  "flacenc",
- "mp3lame-encoder",
  "ndk-sys",
  "opus-pure",
 ]

@@ -30,5 +30,5 @@ ndk-sys = { version = "=0.6.0", features = ["media"] }
 [dev-dependencies]
 # tests make WavPack files to play back
 wavicle = { version = "=0.2.0", default-features = false, features = ["decode", "encode"] }
-chelys-aac = "=0.0.3"
-chelys-mp4 = "=0.0.3"
+chelys-aac = "=0.0.4"
+chelys-mp4 = "=0.0.4"

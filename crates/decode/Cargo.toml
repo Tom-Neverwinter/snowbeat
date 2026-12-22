@@ -32,8 +32,8 @@ wavicle = { version = "=0.2.0", default-features = false, features = ["decode"] 
 base64 = "=0.22.1"
 encoding_rs = "=0.8.44"
 opus-pure = "=0.2.6"
-# only its Tags and TTA filter; no LAME (C)
-player-encode = { path = "../encode", default-features = false }
+# only its Tags and TTA filter
+player-encode = { path = "../encode" }
 symphonia = { version = "=0.5.5", default-features = false, features = ["flac", "mp3", "ogg", "vorbis", "aac", "alac", "isomp4", "aiff", "caf", "wav", "pcm"] }
 rustysynth = { version = "=1.3.8", optional = true }
 xmrsplayer = { version = "=0.15.0", optional = true }

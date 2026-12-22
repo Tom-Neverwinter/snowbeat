@@ -1037,7 +1037,7 @@ fn roundtrip_all_encoders_and_transcode_chain() {
         assert!(max_err < 2e-4, "{name} max error {max_err}");
     }
 
-    // 5. MP3 (LAME 320 kbps + 192 kbps): verify ID3v2.3 tags, gapless frame count, and RMS signal energy
+    // 5. MP3 (320 kbps + 192 kbps): verify ID3v2.3 tags, exact gapless length, and RMS signal energy
     for kbps in [320, 192] {
         let mp3 = dir.join(format!("test_{kbps}.mp3"));
         encode_pcm(&pcm, rate, &tags, &mp3, EncodeFormat::Mp3 { kbps }).unwrap();
@@ -1046,7 +1046,7 @@ fn roundtrip_all_encoders_and_transcode_chain() {
         assert_eq!((tg.title.as_str(), tg.artist.as_str(), tg.track), ("Glacier Drift", "Snowbeat DSP", 7));
         assert_eq!(tg.composer, "Ice Quartet");
         let got_frames = dec_mp3.len() / 2;
-        assert!(got_frames.abs_diff(n_frames) <= 1152, "MP3 frames {got_frames} vs {n_frames}");
+        assert_eq!(got_frames, n_frames, "MP3 frames");
         let rms: f32 = (dec_mp3.iter().map(|s| s * s).sum::<f32>() / dec_mp3.len() as f32).sqrt();
         assert!(rms > 0.30 && rms < 0.55, "MP3 RMS {rms}");
     }
@@ -1367,8 +1367,8 @@ fn crossfade_mixer_and_streaming_resampler_are_smooth() {
             total_out_frames += 1;
         }
     }
-    // 1.0 s of 44.1 kHz -> ~48,000 frames at 48 kHz (less the filter's 16 frames of lookahead), no chunk-boundary jumps
-    assert!((48_000 - total_out_frames as i64) <= 20 && total_out_frames <= 48_002, "got {total_out_frames}");
+    // 1.0 s of 44.1 kHz -> ~48,000 frames at 48 kHz (less the filter's 32 frames of lookahead), no chunk-boundary jumps
+    assert!((48_000 - total_out_frames as i64) <= 36 && total_out_frames <= 48_002, "got {total_out_frames}");
     assert!(max_step < 0.025, "discontinuity step {max_step}");
 }
 
@@ -2684,4 +2684,44 @@ fn engine_removing_the_current_song_while_stopped_or_last() {
     for f in [a, b] {
         let _ = std::fs::remove_file(f);
     }
+}
+
+/// Lossy conversions play back at the original's length and in step with it, so albums stay gapless.
+#[test]
+fn mp3_and_aac_line_up_with_the_original() {
+    use player_core::encode::{EncodeFormat, encode_pcm};
+    let dir = std::env::temp_dir().join(format!("player-lossy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (rate, out_rate) in [(16_000u32, 16_000u32), (44_100, 44_100), (96_000, 48_000)] {
+        // a rising sweep: only one lag lines it up
+        let n = rate as usize * 3 + 333;
+        let mut pcm: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let t = i as f64 / rate as f64;
+                let v = (std::f64::consts::TAU * (200.0 * t + 300.0 * t * t)).sin() as f32 * 0.4;
+                [v, v * 0.5]
+            })
+            .collect();
+        // sharp hits on the left only: an encoder that then splits the channels' block sizes loses whole frames here
+        for hit in (n * 3 / 4..n - 200).step_by(rate as usize / 7) {
+            (0..100).for_each(|i| pcm[(hit + i) * 2] += if i % 2 == 0 { 0.5 } else { -0.5 });
+        }
+        let want = player_encode::resample_stereo(&pcm, rate, out_rate);
+        pcm[10] = f32::NAN; // a broken sample must not stop a conversion
+        for fmt in [EncodeFormat::Mp3 { kbps: 320 }, EncodeFormat::M4aAac { kbps: 256 }] {
+            let dst = dir.join(format!("a.{}", fmt.extension()));
+            encode_pcm(&pcm, rate, &Default::default(), &dst, fmt).unwrap();
+            let mut d = player_core::decode::Decoder::open(&dst).unwrap();
+            assert_eq!(d.rate, out_rate);
+            let got: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+            let at = out_rate as usize;
+            let err = |lag: i64, len: usize| (0..len).map(|i| (got[((at + i) as i64 + lag) as usize * 2] - want[(at + i) * 2]).powi(2) as f64).sum::<f64>();
+            let best = (-2500..=2500).min_by(|a, b| err(*a, at / 4).total_cmp(&err(*b, at / 4))).unwrap();
+            let rms = (err(best, at) / at as f64).sqrt();
+            println!("{fmt:?} {rate}: {} of {} frames, lag {best}, error {rms:.5}", got.len() / 2, want.len() / 2);
+            assert_eq!((got.len(), best), (want.len(), 0), "{fmt:?} at {rate} Hz");
+            assert!(rms < 0.01, "{fmt:?} at {rate} Hz: {rms}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
