@@ -9,6 +9,9 @@ use std::f32::consts::TAU;
 use egui::{Color32, Context, Id, LayerId, Order, Painter, Pos2, Rect, Vec2};
 use player_core::library::{is_holiday_window, now_unix};
 
+/// Seconds without a touch before animations wind down, to keep the phone cool.
+pub const IDLE_SECS: f32 = 15.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SnowMode {
     #[default]
@@ -213,8 +216,10 @@ impl SnowField {
         }
     }
 
-    pub fn draw(&mut self, ctx: &Context, rect: Rect, mode: SnowMode, density: SnowDensity, speed: SnowSpeed) {
-        if !mode.is_active() || rect.width() < 20.0 || rect.height() < 20.0 {
+    pub fn draw(&mut self, ctx: &Context, rect: Rect, mode: SnowMode, density: SnowDensity, speed: SnowSpeed, idle: f32) {
+        // each frame costs power: with nobody touching the screen the snow fades out and stops asking for frames
+        let fade = (IDLE_SECS + 1.0 - idle).clamp(0.0, 1.0);
+        if fade == 0.0 || !mode.is_active() || rect.width() < 20.0 || rect.height() < 20.0 {
             self.last_time = None;
             return;
         }
@@ -231,7 +236,7 @@ impl SnowField {
         }
 
         let now = ctx.input(|i| i.time);
-        let dt = self.last_time.map_or(0.016, |t| (now - t).clamp(0.001, 0.05) as f32);
+        let dt = self.last_time.map_or(0.016, |t| (now - t).clamp(0.001, 0.1) as f32);
         self.last_time = Some(now);
 
         let pointer = ctx.input(|i| i.pointer.latest_pos());
@@ -288,7 +293,7 @@ impl SnowField {
             let edge_fade = ((f.ny * 10.0).clamp(0.0, 1.0)) * (((1.01 - f.ny) * 7.5).clamp(0.0, 1.0));
             let shimmer = 0.88 + 0.12 * (t * f.twinkle_freq + f.phase).sin();
             // Subtle, airy opacity: 0.10 for distant powder up to ~0.46 for near motes.
-            let alpha = (0.10 + f.depth * 0.36) * edge_fade * shimmer;
+            let alpha = (0.10 + f.depth * 0.36) * edge_fade * shimmer * fade;
             if alpha <= 0.015 {
                 continue;
             }
@@ -297,7 +302,7 @@ impl SnowField {
         }
 
         if focused {
-            ctx.request_repaint_after(std::time::Duration::from_millis(22));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 }

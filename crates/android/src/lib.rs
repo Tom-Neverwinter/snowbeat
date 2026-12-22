@@ -7,7 +7,7 @@
 mod jni_glue {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
     use android_activity::AndroidApp;
@@ -209,11 +209,16 @@ mod jni_glue {
             State::Playing => 1,
             State::Paused => 2,
         };
-        let liked = if s.path.is_empty() {
-            false
-        } else {
-            c.open_lib().ok().and_then(|l| l.track_stats(&s.path).ok()).is_some_and(|ts| ts.likes > 0)
-        };
+        // asked every second, all day: the library is only opened when the song or the library changed
+        static LIKED: Mutex<(String, u64, bool)> = Mutex::new((String::new(), 0, false));
+        let rev = c.db_rev.load(Ordering::Relaxed);
+        let mut last = LIKED.lock().unwrap();
+        if last.0 != s.path || last.1 != rev {
+            let liked = !s.path.is_empty() && c.open_lib().ok().and_then(|l| l.track_stats(&s.path).ok()).is_some_and(|ts| ts.likes > 0);
+            *last = (s.path.clone(), rev, liked);
+        }
+        let liked = last.2;
+        drop(last);
         let ui_play = UI_PLAY_FLAG.swap(false, Ordering::Relaxed);
         let pause_noisy = c.pause_on_noisy.load(Ordering::Relaxed);
         let auto_hide_nav = c.auto_hide_nav.load(Ordering::Relaxed);

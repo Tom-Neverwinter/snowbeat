@@ -857,11 +857,12 @@ impl Run {
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
             let c = if self.state == State::Playing {
-                // top the buffer (and any active crossfade lookahead window) up as fast as it drains; once full, look again in 200 ms
+                // top the buffer (and any active crossfade lookahead window) up as fast as it drains; once full, look again in a while
                 let wait = if self.dec.is_some() && (self.buffered() < self.ahead() || self.hold.len() < self.xfade_samples()) {
                     Duration::ZERO
                 } else {
-                    Duration::from_millis(200)
+                    // offloaded: the audio chip holds seconds, so let the CPU sleep longer
+                    Duration::from_millis(if self.out.as_ref().is_some_and(|o| o.holds > 0) { 500 } else { 200 })
                 };
                 let wait = self.check_ab().map_or(wait, |until_b| wait.min(until_b));
                 match rx.recv_timeout(wait) {

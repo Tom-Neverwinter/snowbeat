@@ -1699,6 +1699,8 @@ pub struct PlayerApp {
     last_ime: Option<(egui::Id, egui::output::IMEOutput)>,
     /// The text box Settings last scrolled above the keyboard.
     ime_scrolled: Option<egui::Id>,
+    /// When (egui time) the screen was last touched or a key pressed: animations wind down after a while.
+    last_input: f64,
     cached_items: Vec<Item>,
     cached_node_key: String,
     cached_rev: u64,
@@ -1946,6 +1948,7 @@ impl PlayerApp {
             big_cache: Default::default(),
             last_ime: None,
             ime_scrolled: None,
+            last_input: 0.0,
             cached_items: Vec::new(),
             cached_node_key: String::new(),
             cached_rev: 0,
@@ -8180,6 +8183,11 @@ impl PlayerApp {
             self.show_toast(msg, None);
         }
         self.sync_theme(&ctx);
+        let (now, touched) = ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down()));
+        if touched {
+            self.last_input = now;
+        }
+        let idle = (now - self.last_input) as f32;
 
         self.core.ui_ctx.lock().unwrap().get_or_insert_with(|| ctx.clone());
         if self.core.trim_pending.swap(false, Ordering::Relaxed) {
@@ -8222,7 +8230,7 @@ impl PlayerApp {
             if status.state == State::Playing {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
-            self.snow.draw(&ctx, full_rect, self.snow_mode, self.snow_density, self.snow_speed);
+            self.snow.draw(&ctx, full_rect, self.snow_mode, self.snow_density, self.snow_speed, idle);
             return;
         }
 
@@ -8288,11 +8296,11 @@ impl PlayerApp {
             });
 
         if status.state == State::Playing || self.core.scanning.load(Ordering::Relaxed) {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(if idle > snow::IDLE_SECS { 200 } else { 50 }));
         }
 
         self.draw_boot_splash(&ctx, full_rect, &p);
-        self.snow.draw(&ctx, full_rect, self.snow_mode, self.snow_density, self.snow_speed);
+        self.snow.draw(&ctx, full_rect, self.snow_mode, self.snow_density, self.snow_speed, idle);
     }
 }
 

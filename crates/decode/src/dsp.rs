@@ -68,6 +68,9 @@ impl EqSettings {
     }
 }
 
+/// Samples (256 frames) worked on at a time: small enough to stay in the CPU's first cache.
+const BLOCK: usize = 512;
+
 #[derive(Clone, Copy, Default)]
 struct Biquad {
     b0: f32,
@@ -119,6 +122,20 @@ impl Biquad {
             }
         };
         (self.b0, self.b1, self.b2, self.a1, self.a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    }
+
+    /// Both channels of a block at once, the state in registers: the EQ's cost is what keeps the CPU awake.
+    fn run_block(&mut self, o: &mut [f32]) {
+        let Biquad { b0, b1, b2, a1, a2, z: [l, r] } = *self;
+        let [mut x1, mut x2, mut y1, mut y2]: [[f32; 2]; 4] = std::array::from_fn(|i| [l[i], r[i]]);
+        for fr in o.as_chunks_mut::<2>().0 {
+            let x = *fr;
+            for c in 0..2 {
+                fr[c] = b0 * x[c] + b1 * x1[c] + b2 * x2[c] - a1 * y1[c] - a2 * y2[c];
+            }
+            (x2, x1, y2, y1) = (x1, x, y1, *fr);
+        }
+        self.z = std::array::from_fn(|c| [x1[c], x2[c], y1[c], y2[c]]);
     }
 
     #[inline]
@@ -231,6 +248,8 @@ pub struct Limiter {
     held: Vec<f32>,
     held_sum: f64,
     gain: f32,
+    /// Frames in a row that needed no limiting.
+    calm: usize,
 }
 
 impl Limiter {
@@ -245,11 +264,40 @@ impl Limiter {
         if rate != self.rate || self.delay.is_empty() {
             self.reset(rate.max(1));
         }
+        for block in o.chunks_mut(BLOCK) {
+            // most music never needs limiting: once nothing held asks for less gain, only the delay is left to do
+            let idle = self.gain == 1.0 && self.calm > self.ahead * 2;
+            if idle && block.iter().all(|x| x.abs() <= Self::CEILING) {
+                self.delay_only(block);
+            } else {
+                self.limit(block);
+            }
+        }
+    }
+
+    fn delay_only(&mut self, o: &mut [f32]) {
+        let mut at = (self.n % self.ahead as u64) as usize * 2;
+        for fr in o.as_chunks_mut::<2>().0 {
+            let d = &mut self.delay[at..at + 2];
+            (fr[0], fr[1], d[0], d[1]) = (d[0], d[1], fr[0], fr[1]);
+            at += 2;
+            if at == self.delay.len() {
+                at = 0;
+            }
+        }
+        self.n += (o.len() / 2) as u64;
+        self.mins.clear();
+        self.mins.push_back((self.n - 1, 1.0));
+        self.held_sum = self.ahead as f64;
+    }
+
+    fn limit(&mut self, o: &mut [f32]) {
         let release = 1.0 - (-1.0 / (0.15 * self.rate as f32)).exp();
         let ahead = self.ahead as u64;
         for fr in o.as_chunks_mut::<2>().0 {
             let peak = fr[0].abs().max(fr[1].abs());
             let need = if peak > Self::CEILING { Self::CEILING / peak } else { 1.0 };
+            self.calm = if need < 1.0 { 0 } else { self.calm + 1 };
             while self.mins.back().is_some_and(|&(_, g)| g >= need) {
                 self.mins.pop_back();
             }
@@ -388,14 +436,12 @@ impl Dsp {
                 .collect();
         }
         let pre = 10f32.powf(p.preamp / 20.0);
-        for fr in o.as_chunks_mut::<2>().0 {
-            let (mut l, mut r) = (fr[0] * pre, fr[1] * pre);
+        for block in o.chunks_mut(BLOCK) {
+            block.iter_mut().for_each(|x| *x *= pre);
             for f in &mut self.param_filters {
-                l = f.run(0, l);
-                r = f.run(1, r);
+                f.run_block(block);
             }
-            fr[0] = l.clamp(-1.0, 1.0);
-            fr[1] = r.clamp(-1.0, 1.0);
+            block.iter_mut().for_each(|x| *x = x.clamp(-1.0, 1.0));
         }
     }
 
@@ -560,13 +606,10 @@ impl Dsp {
         if !self.settings.on || self.filters.is_empty() {
             return;
         }
-        for fr in o.as_chunks_mut::<2>().0 {
-            let (mut l, mut r) = (fr[0], fr[1]);
+        for block in o.chunks_mut(BLOCK) {
             for f in &mut self.filters {
-                l = f.run(0, l);
-                r = f.run(1, r);
+                f.run_block(block);
             }
-            (fr[0], fr[1]) = (l, r);
         }
     }
 
@@ -605,6 +648,32 @@ mod tests {
         let p = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!((p - 0.95).abs() < 1e-3, "click held at the ceiling: {p}");
         assert!(v[1000 + 192].abs() > 0.9, "and delayed by 96 frames");
+    }
+
+    #[test]
+    fn block_processing_matches_sample_by_sample() {
+        // quiet and loud stretches of odd lengths, different on each side
+        let v: Vec<f32> = (0..60_000)
+            .map(|i| (i as f32 * 0.037).sin() * if (i / 9_001) % 2 == 0 { 0.5 } else { 1.6 } * if i % 2 == 0 { 1.0 } else { 0.7 })
+            .collect();
+        let (mut fast, mut slow) = (v.clone(), v.clone());
+        let (mut a, mut b) = (Limiter::default(), Limiter::default());
+        b.reset(48_000);
+        for part in fast.chunks_mut(1_234) {
+            a.process(part, 48_000);
+        }
+        b.limit(&mut slow);
+        assert!(fast == slow, "the limiter's shortcut changed the sound");
+
+        let (mut f, mut g) = (Biquad::default(), Biquad::default());
+        f.set(Kind::Peak, 1_000.0, 6.0, 1.4, 48_000.0);
+        g.set(Kind::Peak, 1_000.0, 6.0, 1.4, 48_000.0);
+        let (mut fast, mut slow) = (v.clone(), v);
+        fast.chunks_mut(BLOCK).for_each(|b| f.run_block(b));
+        for fr in slow.chunks_mut(2) {
+            (fr[0], fr[1]) = (g.run(0, fr[0]), g.run(1, fr[1]));
+        }
+        assert!(fast == slow, "the block filter changed the sound");
     }
 
     #[test]
