@@ -5842,7 +5842,10 @@ impl PlayerApp {
                 .color(p.text_secondary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(RichText::new("Saved").size(12.0).color(p.text_muted), |ui| self.saved_queues_menu(ui, status));
+                // a menu closes at any tap inside it: this one has a field to type a name in
+                egui::containers::menu::MenuButton::new(RichText::new("Saved").size(12.0).color(p.text_muted))
+                    .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+                    .ui(ui, |ui| self.saved_queues_menu(ui, status));
                 if status.queue_len > 0
                     && ui
                         .add(egui::Button::new(RichText::new("Clear").size(12.0).color(p.text_muted)).fill(Color32::TRANSPARENT))
@@ -9005,7 +9008,7 @@ mod slider_guard_tests {
         let ctx = egui::Context::default();
         let mut v = 5.0f32;
         let mut rect = Rect::NOTHING;
-        let mut frame = |events: Vec<Event>, v: &mut f32, rect: &mut Rect| {
+        let frame = |events: Vec<Event>, v: &mut f32, rect: &mut Rect| {
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
             ctx.run_ui(input, |ui| {
                 ui.spacing_mut().slider_width = 200.0;
