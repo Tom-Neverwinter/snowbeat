@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::decode::{Decoder, Tags};
 
@@ -252,6 +252,9 @@ struct Shared {
     out_ch: std::sync::atomic::AtomicUsize,
     /// Frames handed to the output that it hasn't played yet (offloaded: seconds), so the position is what's heard.
     unheard: AtomicU64,
+    /// Offloaded, the output takes seconds at a time, so `heard` moves in steps: what it was when last looked at, and
+    /// when. The position counts on from there.
+    heard_at: Mutex<Option<(u64, Instant)>>,
     /// Stutter clues: callbacks that ran out of buffered audio partway, and that found `buf` locked by another thread.
     dry: AtomicU64,
     contended: AtomicU64,
@@ -271,6 +274,7 @@ impl Default for Shared {
             fmt_gen: AtomicU64::new(0),
             out_ch: std::sync::atomic::AtomicUsize::new(2),
             unheard: AtomicU64::new(0),
+            heard_at: Mutex::new(None),
             dry: AtomicU64::new(0),
             contended: AtomicU64::new(0),
             lost: AtomicBool::new(false),
@@ -452,8 +456,10 @@ fn snapshot(sh: &Shared) -> Status {
     let mut s = sh.status.lock().unwrap().clone();
     if s.state != State::Stopped && s.rate > 0 {
         let tempo = if s.song_speed > 0.0 { s.song_speed as f64 } else if s.tempo > 0.0 { s.tempo as f64 } else { 1.0 };
+        let at = sh.heard_at.lock().unwrap().filter(|_| s.state == State::Playing);
+        let heard = at.map_or_else(|| heard(sh), |(h, t)| h + (t.elapsed().as_secs_f64().min(1.0) * s.rate as f64) as u64);
         // at 1.5× speed each second of output is 1.5 s of the song
-        s.pos_ms = s.base_ms + (heard(sh).saturating_sub(s.start) as f64 * 1000.0 / s.rate as f64 * tempo) as u64;
+        s.pos_ms = s.base_ms + (heard.saturating_sub(s.start) as f64 * 1000.0 / s.rate as f64 * tempo) as u64;
     }
     if s.state == State::Playing {
         for (i, b) in sh.bars_bits.iter().enumerate() {
@@ -786,12 +792,11 @@ impl Run {
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
             let c = if self.state == State::Playing {
-                // top the buffer (and any active crossfade lookahead window) up as fast as it drains; once full, look again in 200 ms
+                // top the buffer (and any active crossfade lookahead window) up as fast as it drains; once full, wait
                 let wait = if self.dec.is_some() && (self.buffered() < self.ahead() || self.hold.len() < self.xfade_samples()) {
                     Duration::ZERO
                 } else {
-                    // no longer than this: with the offloaded output, the position shown moves on only here
-                    Duration::from_millis(200)
+                    self.idle_wait()
                 };
                 let wait = self.check_ab().map_or(wait, |until_b| wait.min(until_b));
                 match rx.recv_timeout(wait) {
@@ -813,6 +818,14 @@ impl Run {
                 self.log_level();
             }
         }
+    }
+
+    /// How long to sleep with the buffer full. Offloaded, longer (the CPU's sleep is the point of it), but up for the
+    /// moment the next song starts.
+    fn idle_wait(&self) -> Duration {
+        let Some(o) = self.out.as_ref().filter(|o| o.holds > 0) else { return Duration::from_millis(200) };
+        let to_next = self.next.front().map_or(u64::MAX, |t| t.start.saturating_sub(heard(&self.sh)).saturating_mul(1000) / o.rate.max(1) as u64);
+        Duration::from_millis(to_next.saturating_add(10).min(500))
     }
 
     fn log_level(&mut self) {
@@ -1441,6 +1454,7 @@ impl Run {
         }
         if let Some(o) = &self.out {
             self.sh.unheard.store(o.unheard(), Relaxed);
+            *self.sh.heard_at.lock().unwrap() = (o.holds > 0 && !o.waiting.get()).then(|| (heard(&self.sh), Instant::now()));
         }
         // the output passed a gapless boundary: the next track is now the one heard
         let played = heard(&self.sh);
@@ -1941,6 +1955,7 @@ impl Run {
             if let Some(o) = &self.out {
                 let _ = o.pause();
             }
+            *self.sh.heard_at.lock().unwrap() = None;
             self.set_state(State::Paused);
         }
     }
@@ -2244,6 +2259,7 @@ fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
         Ok(st)
     };
     sh.unheard.store(0, Relaxed);
+    *sh.heard_at.lock().unwrap() = None;
     // a fresh output has nothing to reopen for (a setting change before anything played asked for one)
     sh.lost.store(false, Relaxed);
     // AAUDIO_PERFORMANCE_MODE_POWER_SAVING_OFFLOADED (Android 16): our PCM, through the DSP's own big buffer

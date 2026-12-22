@@ -892,6 +892,8 @@ struct TtaDecoder {
     default_frame_len: usize,
     frame_offsets: Vec<(u64, u32)>,
     cur_frame: usize,
+    /// Samples to drop from the next frame: a seek lands inside it.
+    skip: usize,
 }
 
 struct LeBitReader<'a> {
@@ -1000,6 +1002,7 @@ impl TtaDecoder {
                 default_frame_len,
                 frame_offsets,
                 cur_frame: 0,
+                skip: 0,
             }),
             rate,
             frames: Some(total_frames),
@@ -1095,11 +1098,14 @@ impl FormatDecoder for TtaDecoder {
             _ => 1.0 / 8_388_608.0f32,
         };
         let floats: Vec<f32> = raw_i32.into_iter().map(|s| (s as f32 * scale).clamp(-1.0, 1.0)).collect();
-        Some(crate::decode::downmix_to_stereo(&floats, self.channels))
+        let mut out = crate::decode::downmix_to_stereo(&floats, self.channels);
+        out.drain(..(std::mem::take(&mut self.skip) * 2).min(out.len()));
+        Some(out)
     }
 
     fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
         let target_sample = ((ms * self.rate as u64) / 1000).min(self.total_frames);
+        self.skip = target_sample as usize % self.default_frame_len;
         self.cur_frame = ((target_sample as usize) / self.default_frame_len).min(self.frame_offsets.len());
         Ok(())
     }

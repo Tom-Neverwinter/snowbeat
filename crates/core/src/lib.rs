@@ -56,6 +56,8 @@ fn is_system_sound_dir(d: &Path) -> bool {
 pub struct ScannedFiles {
     pub audio: Vec<(PathBuf, i64, i64)>,
     pub playlists: Vec<(PathBuf, i64)>,
+    /// Folders and files that are there but couldn't be read: what was known under them isn't gone.
+    pub unread: Vec<PathBuf>,
 }
 
 /// Single-pass directory walk collecting audio files and playlist files in one FUSE sweep without holding any database lock.
@@ -63,18 +65,29 @@ pub fn scan_all(root: &Path) -> ScannedFiles {
     let mut audio = Vec::new();
     let mut playlists = Vec::new();
     let mut cues = Vec::new();
+    let mut unread = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(d) = dirs.pop() {
         if d != root && (d.join(".nomedia").exists() || is_system_sound_dir(&d)) {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            unread.push(d);
+            continue;
+        };
+        for e in rd {
+            let Ok(e) = e else {
+                unread.push(d.clone());
+                break;
+            };
             if e.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(ft) = e.file_type() else { continue };
             let p = e.path();
+            let Ok(ft) = e.file_type() else {
+                unread.push(p);
+                continue;
+            };
             if ft.is_dir() {
                 dirs.push(p);
             } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
@@ -85,7 +98,10 @@ pub fn scan_all(root: &Path) -> ScannedFiles {
                     let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
                     cues.push((p, mtime.map_or(0, |d| d.as_secs() as i64)));
                 } else if is_aud || is_pl {
-                    let Ok(m) = e.metadata() else { continue };
+                    let Ok(m) = e.metadata() else {
+                        unread.push(p);
+                        continue;
+                    };
                     let mtime = m
                         .modified()
                         .ok()
@@ -121,7 +137,7 @@ pub fn scan_all(root: &Path) -> ScannedFiles {
     }
     audio.sort_by(|a, b| a.0.cmp(&b.0));
     playlists.sort_by(|a, b| a.0.cmp(&b.0));
-    ScannedFiles { audio, playlists }
+    ScannedFiles { audio, playlists, unread }
 }
 
 fn scan_by_ext(root: &Path, exts: &[&str]) -> Vec<PathBuf> {

@@ -230,13 +230,13 @@ fn tpdf_lsb() -> f32 {
     })
 }
 
-/// Float to 16-bit with TPDF dither; digital silence stays silent.
+/// Float to 16-bit with TPDF dither. A sample that is already a 16-bit value (what the decoders give for a 16-bit
+/// file) goes through as it is: a lossless file converted to a lossless format stays the same, bit for bit.
 #[inline]
 fn f32_to_i16(s: f32) -> i16 {
-    if s == 0.0 {
-        return 0;
-    }
-    (s.clamp(-1.0, 1.0) * 32_767.0 + tpdf_lsb()).round().clamp(-32_768.0, 32_767.0) as i16
+    let v = s * 32_768.0;
+    let v = if v == v.round() { v } else { (v + tpdf_lsb()).round() };
+    v.clamp(-32_768.0, 32_767.0) as i16
 }
 
 #[cfg(test)]
@@ -250,11 +250,13 @@ fn dither_turns_a_sub_lsb_tone_into_noise_not_silence() {
     assert!(mean.abs() < 0.05, "unbiased: {mean}");
     assert_eq!(f32_to_i16(0.0), 0);
     assert_eq!(f32_to_i16(1.0), 32_767);
+    assert!((i16::MIN..=i16::MAX).all(|v| f32_to_i16(v as f32 / 32_768.0) == v), "16-bit audio is unchanged");
+    assert!([-8_388_608, -8_388_607, -1, 1, 8_388_607].iter().all(|&v| f32_to_i24(v as f32 / 8_388_608.0) == v));
 }
 
 #[inline]
 fn f32_to_i24(s: f32) -> i32 {
-    (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32
+    (s * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32
 }
 
 /// Builds a compact ID3v2.3 tag (UTF-16LE with BOM for non-ASCII, ISO-8859-1 for pure ASCII) for MP3 and TTA.

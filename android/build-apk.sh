@@ -46,7 +46,7 @@ D=targets/phone-deps
 python -I android/fetch-aars.py $D com.google.android.gms:play-services-wearable:20.0.1 dev.rikka.shizuku:api:13.1.5 dev.rikka.shizuku:provider:13.1.5 >/dev/null
 LIBRES=""
 for r in $D/res/*/; do n=$(basename "$r"); "$BT/aapt2.exe" compile --dir "$r" -o $W/lib-$n.zip; LIBRES="$LIBRES $W/lib-$n.zip"; done
-"$BT/aapt2.exe" link -o $W/base.apk --manifest android/AndroidManifest.xml -I "$JAR" --java $W/gen --debug-mode \
+"$BT/aapt2.exe" link -o $W/base.apk --manifest android/AndroidManifest.xml -I "$JAR" --java $W/gen \
     --extra-packages "$(cat $D/packages.txt)" $LIBRES -R $W/res.zip --auto-add-overlay
 LIBJARS=$(ls $D/jars/*.jar)
 javac -source 17 -target 17 -nowarn -Xlint:-options -classpath "$JAR;$(echo $LIBJARS | tr ' ' ';')" -d $W/classes $(find android/java $W/gen -name '*.java')

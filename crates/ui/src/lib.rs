@@ -54,6 +54,8 @@ pub struct CoreContext {
     pub music_dir: Mutex<PathBuf>,
     pub lastfm_dir: Option<PathBuf>,
     pub scanning: AtomicBool,
+    /// The scan asked for and not begun yet: 0 none, 1 a rescan, 2 a full rebuild.
+    scan_wanted: std::sync::atomic::AtomicU8,
     pub scan_msg: Mutex<String>,
     pub converting: AtomicBool,
     pub convert_permille: AtomicU32,
@@ -121,6 +123,11 @@ impl CoreContext {
         // a restore staged last run replaces the library before anything opens it
         let pending = data_dir.join("restore-pending.sqlite");
         if pending.exists() && Library::check_backup(&pending).is_ok() {
+            if db_path.exists()
+                && let Err(e) = Library::keep_logins(&db_path, &pending)
+            {
+                eprintln!("restore: logins not kept: {e}");
+            }
             for ext in ["sqlite-wal", "sqlite-shm"] {
                 let _ = std::fs::remove_file(db_path.with_extension(ext));
             }
@@ -218,6 +225,7 @@ impl CoreContext {
             music_dir: Mutex::new(saved_music),
             lastfm_dir,
             scanning: AtomicBool::new(false),
+            scan_wanted: std::sync::atomic::AtomicU8::new(0),
             scan_msg: Mutex::new(String::from("Ready")),
             converting: AtomicBool::new(false),
             convert_permille: AtomicU32::new(0),
@@ -937,9 +945,17 @@ impl CoreContext {
     }
 
     fn run_scan_job(self: &Arc<Self>, full_rebuild: bool) {
-        if self.scanning.swap(true, Ordering::SeqCst) {
+        self.scan_wanted.fetch_max(1 + u8::from(full_rebuild), Ordering::SeqCst);
+        self.start_wanted_scan();
+    }
+
+    /// Runs the scan that was asked for, unless one is running: that one calls this when it's done, so files that
+    /// came in meanwhile aren't missed.
+    fn start_wanted_scan(self: &Arc<Self>) {
+        if self.scan_wanted.load(Ordering::SeqCst) == 0 || self.scanning.swap(true, Ordering::SeqCst) {
             return;
         }
+        let full_rebuild = self.scan_wanted.swap(0, Ordering::SeqCst) == 2;
         let me = Arc::clone(self);
         std::thread::Builder::new()
             .name("lib-scan".into())
@@ -969,6 +985,7 @@ impl CoreContext {
                 }
                 me.scanning.store(false, Ordering::SeqCst);
                 me.bump_rev();
+                me.start_wanted_scan();
             })
             .ok();
     }
@@ -993,6 +1010,7 @@ impl CoreContext {
             }
             *me.scan_msg.lock().unwrap() = format!("Loudness measured for {done} songs without ReplayGain tags");
             me.scanning.store(false, Ordering::SeqCst);
+            me.start_wanted_scan();
             me.notify(format!("Loudness scan done: {done} songs measured"));
         });
     }
@@ -1023,8 +1041,11 @@ impl CoreContext {
                     }),
                 );
                 match res {
-                    Ok(()) => {
-                        *me.convert_msg.lock().unwrap() = format!("Saved Converted/{dst_name}");
+                    Ok(missing) => {
+                        *me.convert_msg.lock().unwrap() = match missing {
+                            0 => format!("Saved Converted/{dst_name}"),
+                            s => format!("Saved Converted/{dst_name}, but the song's file is damaged: its last {}:{:02} couldn't be read", s / 60, s % 60),
+                        };
                         let root = me.music_dir.lock().unwrap().clone();
                         if let Ok(mut lib) = Library::open(&me.db_path) {
                             let _ = lib.update(&root);
@@ -2815,7 +2836,7 @@ impl PlayerApp {
             return;
         }
         if let Some((pl, song)) = node_id.strip_prefix("addpl\u{1f}").and_then(|r| r.split_once('\u{1f}')) {
-            let res = self.core.open_lib().and_then(|l| l.add_to_playlist(Path::new(pl), Path::new(song)));
+            let res = self.core.open_lib().and_then(|l| l.add_to_playlist(Path::new(pl), &[song]));
             match res {
                 Ok(()) => self.show_toast(format!("Added to {}", truncate_str(&title, 30)), None),
                 Err(e) => self.show_toast(format!("Could not add: {}", truncate_str(&e, 40)), None),
@@ -3165,9 +3186,7 @@ impl PlayerApp {
                 ui.menu_button("Add to playlist", |ui| {
                     for (pl, name) in &pls {
                         if ui.button(truncate_str(name, 30)).clicked() {
-                            let res = self.core.open_lib().and_then(|l| {
-                                self.selected.iter().try_for_each(|s| l.add_to_playlist(Path::new(pl), Path::new(s)))
-                            });
+                            let res = self.core.open_lib().and_then(|l| l.add_to_playlist(Path::new(pl), &self.selected.iter().collect::<Vec<_>>()));
                             match res {
                                 Ok(()) => self.show_toast(format!("Added {n} to {}", truncate_str(name, 30)), None),
                                 Err(e) => self.show_toast(format!("Could not add: {}", truncate_str(&e, 40)), None),
@@ -3495,7 +3514,7 @@ impl PlayerApp {
                 self.show_toast(if k == "next" { "Plays next" } else { "Added to the queue" }.to_string(), None);
             }
             "playlist" => {
-                match self.core.open_lib().and_then(|l| l.add_to_playlist(Path::new(&arg), Path::new(&path))) {
+                match self.core.open_lib().and_then(|l| l.add_to_playlist(Path::new(&arg), &[&path])) {
                     Ok(()) => self.show_toast("Added to the playlist".to_string(), None),
                     Err(e) => self.show_toast(format!("Could not add: {}", truncate_str(&e, 40)), None),
                 }
@@ -7327,7 +7346,7 @@ impl PlayerApp {
             let mut open_converter = false;
             settings_fold(ui, &p, card_cr, "Backup", |ui| {
                 ui.label(
-                    RichText::new("Settings, play counts, ratings, bookmarks and the playlist list, in one file. Android also backs this up to your Google account automatically.")
+                    RichText::new("Settings, play counts, ratings, bookmarks and the playlist list, in one file. Passwords and logins are left out. Android also backs this up to your Google account automatically.")
                         .size(12.5)
                         .color(p.text_muted),
                 );

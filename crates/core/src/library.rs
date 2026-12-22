@@ -349,13 +349,29 @@ pub fn detect_holiday(genre: &str, folder: &str, title: &str, album: &str) -> bo
     HOLIDAY_KEYWORDS.iter().any(|kw| hay.contains(kw))
 }
 
+/// Settings that sign in somewhere: left out of backups, which people keep in shared places.
+const LOGINS: &str = "'share_pass', 'kodi_pass', 'ha_token', 'lastfm_key', 'lastfm_secret', 'lastfm_session', 'lb_token'";
+
 impl Library {
-    /// Writes a consistent copy of the whole library (settings, stats, playlists index, bookmarks, markers) to `out`.
+    /// Before the backup `new` replaces the library `old`: this device's logins, which backups don't have, go along.
+    pub fn keep_logins(old: &Path, new: &Path) -> Result<(), String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        let db = Connection::open(old).map_err(e)?;
+        db.execute("ATTACH ?1 AS new", [new.to_string_lossy()]).map_err(e)?;
+        db.execute(&format!("INSERT OR IGNORE INTO new.settings(key, val) SELECT key, val FROM main.settings WHERE key IN ({LOGINS})"), []).map_err(e)?;
+        Ok(())
+    }
+
+    /// Writes a consistent copy of the library (settings, stats, playlists index, bookmarks, markers), without its
+    /// logins, to `out`.
     pub fn backup_to(&self, out: &Path) -> Result<(), String> {
         // the backup already there goes only once the new one is complete
         let part = PathBuf::from(format!("{}.part", out.display()));
         let _ = std::fs::remove_file(&part);
         let res = self.db.execute("VACUUM INTO ?1", [part.to_string_lossy()]).map_err(|e| e.to_string());
+        // secure_delete: else the text stays in the file's free space
+        let strip = || Connection::open(&part)?.execute_batch(&format!("PRAGMA secure_delete = ON; DELETE FROM settings WHERE key IN ({LOGINS});"));
+        let res = res.and_then(|_| strip().map_err(|e| e.to_string()));
         let res = res.and_then(|_| std::fs::rename(&part, out).map_err(|e| e.to_string()));
         if res.is_err() {
             let _ = std::fs::remove_file(&part);
@@ -595,8 +611,15 @@ impl Library {
         // Single-pass FUSE walk with zero SQLite lock held!
         let crate::ScannedFiles {
             audio: mut disk_audio,
-            playlists: disk_pls,
+            playlists: mut disk_pls,
+            unread,
         } = crate::scan_all(root);
+        // a card that's out or a permission not given yet must not empty the library
+        if unread.iter().any(|d| d == root) {
+            return Err(format!("can't read {}", root.display()));
+        }
+        let not_read = |p: &str| unread.iter().any(|d| Path::new(p).starts_with(d));
+        disk_pls.extend(known_pls.iter().filter(|(p, _)| not_read(p)).map(|(p, m)| (PathBuf::from(p), *m)));
         let skip = self.skip_dirs();
         disk_audio.retain(|(p, ..)| !skip.iter().any(|d| p.starts_with(d)));
 
@@ -609,7 +632,7 @@ impl Library {
                 to_probe.push((p, key, mtime, size));
             }
         }
-        let gone: Vec<String> = known.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+        let gone: Vec<String> = known.keys().filter(|k| !seen.contains(*k) && !not_read(k)).cloned().collect();
 
         let mut changed = 0usize;
         // Decode tags in batches of 80 OUTSIDE any SQLite write lock, then commit each batch in < 5 ms.
@@ -655,8 +678,29 @@ impl Library {
         }
 
         if !gone.is_empty() {
+            let new: Vec<_> = to_probe.iter().filter(|(_, key, ..)| !known.contains_key(key)).collect();
+            let tables: Vec<String> = {
+                let mut q = self
+                    .db
+                    .prepare(
+                        "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c ON c.name = 'path'
+                         WHERE m.type = 'table' AND m.name NOT IN ('tracks', 'credits', 'playlists')",
+                    )
+                    .map_err(e)?;
+                q.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?
+            };
             let tx = self.db.transaction().map_err(e)?;
             for g in &gone {
+                // moved or renamed: ratings, play counts, bookmarks and the rest go with the song
+                let name = Path::new(g).file_name();
+                let mut to = new.iter().filter(|(p, _, mtime, size)| *size == known[g].1 && (p.file_name() == name || *mtime == known[g].0));
+                if let (Some((_, to, ..)), None) = (to.next(), to.next())
+                    && !Path::new(g).exists()
+                {
+                    for t in &tables {
+                        tx.execute(&format!("UPDATE OR IGNORE {t} SET path = ?2 WHERE path = ?1"), [g, to]).map_err(e)?;
+                    }
+                }
                 tx.execute("DELETE FROM tracks WHERE path = ?1", [g]).map_err(e)?;
                 tx.execute("DELETE FROM credits WHERE path = ?1", [g]).map_err(e)?;
                 changed += 1;
@@ -751,7 +795,8 @@ impl Library {
 
     /// Forces a full tag & duration rebuild of every playable file under `root`.
     pub fn force_rebuild(&mut self, root: &Path) -> Result<usize, String> {
-        self.db.execute("DELETE FROM tracks", []).map_err(|e| e.to_string())?;
+        // every file looks changed, so all are read again; nothing is dropped, in case the folder can't be read now
+        self.db.execute("UPDATE tracks SET mtime = -1", []).map_err(|e| e.to_string())?;
         self.update(root)
     }
 
@@ -856,9 +901,9 @@ impl Library {
         Ok(pl)
     }
 
-    pub fn add_to_playlist(&self, pl: &Path, song: &Path) -> Result<(), String> {
+    pub fn add_to_playlist<P: AsRef<Path>>(&self, pl: &Path, songs: &[P]) -> Result<(), String> {
         let mut paths = self.playlist_paths(pl)?;
-        paths.push(song.to_path_buf());
+        paths.extend(songs.iter().map(|s| s.as_ref().to_path_buf()));
         self.save_playlist(pl, &paths)
     }
 
@@ -2110,7 +2155,8 @@ impl Library {
         let mut out = vec![from.to_string()];
         for i in 1..steps.saturating_sub(1) {
             let t = i as f32 / (steps - 1) as f32;
-            let cost = |f: &crate::sonic::Features| (1.0 - t) * crate::sonic::distance(&a, f) + t * crate::sonic::distance(&b, f);
+            // squared: the lowest is then the song that far along the way (unsquared, half-way was a tie for all between)
+            let cost = |f: &crate::sonic::Features| (1.0 - t) * crate::sonic::distance(&a, f).powi(2) + t * crate::sonic::distance(&b, f).powi(2);
             let Some(best) = (0..pool.len()).min_by(|&x, &y| cost(&pool[x].1).total_cmp(&cost(&pool[y].1))) else { break };
             out.push(pool.swap_remove(best).0);
         }
@@ -2624,21 +2670,21 @@ impl Library {
         self.db.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).map_err(|e| e.to_string())
     }
 
-    /// Lowercased file name → library path: how a PC playlist's entries find their songs here.
-    fn by_filename(&self) -> Result<HashMap<String, String>, String> {
+    /// Lowercased file name → library paths: how a PC playlist's entries find their songs here.
+    fn by_filename(&self) -> Result<crate::playlist::ByName, String> {
         let mut q = self.db.prepare("SELECT path FROM tracks").map_err(|e| e.to_string())?;
         let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        let mut by_fname = HashMap::new();
+        let mut by_fname = crate::playlist::ByName::new();
         for p in rows.flatten() {
             if let Some(fname) = Path::new(&p).file_name().and_then(|n| n.to_str()) {
-                by_fname.entry(fname.to_ascii_lowercase()).or_insert_with(|| p.clone());
+                by_fname.entry(fname.to_ascii_lowercase()).or_default().push(p.clone());
             }
         }
         Ok(by_fname)
     }
 
     fn resolve_playlist_tracks(&self, playlist_path: &Path) -> Result<Vec<(String, String, String)>, String> {
-        let mut by_fname: HashMap<String, String> = HashMap::new();
+        let mut by_fname = crate::playlist::ByName::new();
         let mut by_path: HashMap<String, (String, String)> = HashMap::new();
         {
             let mut q = self.db.prepare("SELECT path, title, artist FROM tracks").map_err(|e| e.to_string())?;
@@ -2647,7 +2693,7 @@ impl Library {
                 .map_err(|e| e.to_string())?;
             for row in rows.flatten() {
                 if let Some(fname) = Path::new(&row.0).file_name().and_then(|n| n.to_str()) {
-                    by_fname.entry(fname.to_ascii_lowercase()).or_insert_with(|| row.0.clone());
+                    by_fname.entry(fname.to_ascii_lowercase()).or_default().push(row.0.clone());
                 }
                 by_path.insert(row.0, (row.1, row.2));
             }

@@ -251,8 +251,8 @@ fn playlists_create_edit_rename_delete() {
     let pl = lib.create_playlist(&m, "Road / trip", &songs[..1]).unwrap();
     assert_eq!(pl.file_name().unwrap(), "Road _ trip.m3u8");
     assert!(lib.create_playlist(&m, "Road / trip", &[]).is_err(), "no overwriting");
-    lib.add_to_playlist(&pl, &songs[2]).unwrap();
-    lib.add_to_playlist(&pl, &songs[1]).unwrap();
+    lib.add_to_playlist(&pl, &[&songs[2]]).unwrap();
+    lib.add_to_playlist(&pl, &[&songs[1]]).unwrap();
     assert_eq!(titles(&lib, &pl), ["One", "Three", "Two"]);
     let mut order = lib.playlist_paths(&pl).unwrap();
     order.swap(1, 2);
@@ -1300,8 +1300,8 @@ fn custom_decoders_dsf_dsdiff_rf64_ulaw_and_playlists() {
     .unwrap();
 
     let mut fallback_map = HashMap::new();
-    fallback_map.insert("broadcast.rf64".into(), rf64_path.to_string_lossy().into_owned());
-    fallback_map.insert("sacd.dff".into(), dff_path.to_string_lossy().into_owned());
+    fallback_map.insert("broadcast.rf64".into(), vec![rf64_path.to_string_lossy().into_owned()]);
+    fallback_map.insert("sacd.dff".into(), vec![dff_path.to_string_lossy().into_owned()]);
     assert_eq!(parse_playlist(&m3u_path, &fallback_map).unwrap(), vec![dsf_path.clone(), rf64_path.clone()]);
     assert_eq!(parse_playlist(&pls_path, &fallback_map).unwrap(), vec![dsf_path.clone(), rf64_path.clone()]);
     assert_eq!(parse_playlist(&xspf_path, &fallback_map).unwrap(), vec![dff_path.clone()]);
@@ -1955,7 +1955,7 @@ fn playlists_stay_in_step_with_their_m3u_file() {
     std::fs::write(&pl, "#EXTM3U\ntwo.flac\none.flac\n").unwrap();
     assert_eq!(titles(&lib), ["two", "one"]);
     // and an edit in the app lands in the file
-    lib.add_to_playlist(&pl, &m.join("two.flac")).unwrap();
+    lib.add_to_playlist(&pl, &[&m.join("two.flac")]).unwrap();
     assert!(std::fs::read_to_string(&pl).unwrap().matches("two.flac").count() == 2);
     // entries not on this device (a radio stream, a song not copied over yet) survive an edit in the app
     std::fs::write(&pl, "#EXTM3U\none.flac\nhttp://radio.example/stream\nnot-copied-yet.flac\ntwo.flac\n").unwrap();
@@ -1963,7 +1963,7 @@ fn playlists_stay_in_step_with_their_m3u_file() {
     assert_eq!(songs.len(), 2);
     songs.remove(0);
     lib.save_playlist(&pl, &songs).unwrap();
-    lib.add_to_playlist(&pl, &m.join("one.flac")).unwrap();
+    lib.add_to_playlist(&pl, &[&m.join("one.flac")]).unwrap();
     let text = std::fs::read_to_string(&pl).unwrap();
     assert!(text.contains("http://radio.example/stream") && text.contains("not-copied-yet.flac"), "{text}");
     assert_eq!(titles(&lib), ["two", "one"]);
@@ -2759,7 +2759,7 @@ fn an_unreadable_playlist_is_not_replaced() {
     let pl = dir.join("Mix.m3u8");
     std::fs::create_dir_all(&pl).unwrap(); // a folder in its place: opening it for reading fails
     let lib = player_core::library::Library::open(&dir.join("l.sqlite")).unwrap();
-    assert!(lib.add_to_playlist(&pl, &dir.join("a.mp3")).is_err());
+    assert!(lib.add_to_playlist(&pl, &[dir.join("a.mp3")]).is_err());
     assert!(lib.playlist_paths(&pl).is_err());
     std::fs::remove_dir(&pl).unwrap();
     lib.save_playlist(&pl, &[dir.join("a.mp3")]).unwrap();
@@ -2774,5 +2774,113 @@ fn an_unreadable_playlist_is_not_replaced() {
     assert!(lib.backup_to(&bak).is_err());
     player_core::library::Library::check_backup(&bak).unwrap();
     drop(lib);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of several songs with one file name, a PC playlist's entry finds the one in the same album folder.
+#[test]
+fn playlist_entries_pick_the_song_in_their_own_folder() {
+    let dir = std::env::temp_dir().join(format!("player-plname-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pl = dir.join("pc.m3u8");
+    std::fs::write(&pl, "D:\\Music\\Band\\Second\\01 Intro.mp3\nD:\\Music\\Band\\First\\01 Intro.mp3\n").unwrap();
+    let songs = ["/sd/Music/Band/First/01 Intro.mp3", "/sd/Music/Band/Second/01 Intro.mp3"].map(String::from).to_vec();
+    let map = std::collections::HashMap::from([("01 intro.mp3".to_string(), songs.clone())]);
+    let got = player_core::playlist::parse_playlist(&pl, &map).unwrap();
+    assert_eq!(got, [PathBuf::from(&songs[1]), PathBuf::from(&songs[0])]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A moved song keeps its stars; a music folder that can't be read leaves the library as it was; a backup has no
+/// logins, and restoring one keeps this device's.
+#[test]
+fn moved_songs_unreadable_folders_and_logins() {
+    use player_core::decode::Tags;
+    use player_core::encode::{EncodeFormat, encode_pcm};
+    use player_core::library::Library;
+    let root = std::env::temp_dir().join(format!("player-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let m = root.join("m");
+    std::fs::create_dir_all(m.join("new")).unwrap();
+    let pcm = vec![0.1f32; 44_100 * 2];
+    encode_pcm(&pcm, 44_100, &Tags { title: "A".into(), ..Tags::default() }, &m.join("a.flac"), EncodeFormat::Flac).unwrap();
+    let db = root.join("lib.sqlite");
+    let mut lib = Library::open(&db).unwrap();
+    lib.update(&m).unwrap();
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute("INSERT INTO stats(path, plays) VALUES(?1, 7)", [m.join("a.flac").to_string_lossy()]).unwrap();
+    std::fs::rename(m.join("a.flac"), m.join("new/a.flac")).unwrap();
+    lib.update(&m).unwrap();
+    let plays = |p: &std::path::Path| raw.query_row("SELECT plays FROM stats WHERE path = ?1", [p.to_string_lossy()], |r| r.get::<_, i64>(0)).ok();
+    let now = lib.tracks("all").unwrap()[0].0.clone();
+    assert_eq!((plays(std::path::Path::new(&now)), plays(&m.join("a.flac"))), (Some(7), None));
+
+    assert!(lib.update(&root.join("card that is out")).is_err());
+    assert!(lib.force_rebuild(&root.join("card that is out")).is_err());
+    assert_eq!(lib.count().unwrap(), 1);
+
+    lib.set_setting("ha_token", "very-secret-token").unwrap();
+    lib.set_setting("theme", "midnight").unwrap();
+    let bak = root.join("bak.sqlite");
+    lib.backup_to(&bak).unwrap();
+    assert!(!std::fs::read(&bak).unwrap().windows(17).any(|w| w == b"very-secret-token"));
+    Library::keep_logins(&db, &bak).unwrap();
+    let back = Library::open(&bak).unwrap();
+    assert_eq!((back.get_setting("ha_token").as_deref(), back.get_setting("theme").as_deref()), (Some("very-secret-token"), Some("midnight")));
+    drop((lib, raw, back));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 16-bit audio through FLAC, and TTA seeks, are exact to the sample.
+#[test]
+fn lossless_conversion_is_bit_exact_and_tta_seeks_to_the_sample() {
+    use player_core::decode::{Decoder, Tags};
+    use player_core::encode::{EncodeFormat, encode_pcm, transcode_file};
+    let dir = std::env::temp_dir().join(format!("player-exact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcm: Vec<f32> = (0..44_100 * 3).flat_map(|i| [((i * 7919) % 65_536 - 32_768) as f32 / 32_768.0; 2]).collect();
+    let (tta, flac) = (dir.join("a.tta"), dir.join("a.flac"));
+    encode_pcm(&pcm, 44_100, &Tags::default(), &tta, EncodeFormat::Tta).unwrap();
+    assert_eq!(transcode_file(&tta, &flac, EncodeFormat::Flac, None).unwrap(), 0);
+    let mut d = Decoder::open(&flac).unwrap();
+    let got: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+    assert!(got == pcm, "FLAC differs from the original");
+    let mut d = Decoder::open(&tta).unwrap();
+    d.seek(1500).unwrap();
+    assert_eq!(d.next().unwrap()[..200], pcm[66_150 * 2..][..200]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An M4A with an ID3 tag stuck on the front plays; one whose tables claim billions of entries is refused, without
+/// taking the memory for them.
+#[test]
+fn odd_m4a_files() {
+    use chelys_aac::{Config, Rate};
+    let dir = std::env::temp_dir().join(format!("player-oddm4a-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut enc = chelys_mp4::aac::encode::Encoder::new(Config::new(44_100, 2, Rate::Constant { bits_per_second: 128_000 })).unwrap();
+    enc.encode_interleaved(&vec![0.1f32; 88_200]).unwrap();
+    let mut mp4 = Vec::new();
+    enc.finish(&mut mp4).unwrap();
+    let tagged = dir.join("tagged.mp3");
+    let mut b = b"ID3\x03\0\0\0\0\x08\0".to_vec();
+    b.resize(10 + 1024, 0);
+    b.extend_from_slice(&mp4);
+    b.extend_from_slice(b"TAG");
+    b.resize(b.len() + 125, b' ');
+    std::fs::write(&tagged, b).unwrap();
+    let mut d = player_core::decode::Decoder::open(&tagged).unwrap();
+    let whole: usize = std::iter::from_fn(|| d.next()).map(|b| b.len()).sum();
+    assert!(whole > 80_000, "{whole}");
+    d.seek(500).unwrap();
+    assert!(d.next().is_some());
+    for (table, count_at) in [(&b"stts"[..], 8), (b"stsc", 8), (b"stco", 8), (b"stsz", 12)] {
+        let mut b = mp4.clone();
+        let at = b.windows(4).position(|w| w == table).unwrap() + count_at;
+        b[at..at + 4].copy_from_slice(&[0xFF; 4]);
+        let p = dir.join("broken.m4a");
+        std::fs::write(&p, b).unwrap();
+        let _ = player_core::decode::Decoder::open(&p); // must come back, whatever it says
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

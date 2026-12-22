@@ -541,8 +541,65 @@ impl Read for NetReader {
     }
 }
 
+/// The part of a file from `base` on, `len` bytes long.
+struct Part {
+    f: File,
+    base: u64,
+    len: u64,
+}
+
+impl Read for Part {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.f.read(out)
+    }
+}
+
+impl Seek for Part {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let to = match to {
+            SeekFrom::Start(n) => SeekFrom::Start(n.saturating_add(self.base)),
+            rel => rel,
+        };
+        self.f.seek(to).map(|n| n.saturating_sub(self.base))
+    }
+}
+
+impl symphonia::core::io::MediaSource for Part {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
+/// Where the MP4 is in a file that starts with an ID3 tag (an M4A renamed to .mp3 and tagged as one), as start and
+/// length; for any other file, all of it.
+fn mp4_after_id3(f: &mut File) -> std::io::Result<(u64, u64)> {
+    let mut h = [0u8; 10];
+    let (mut base, mut end) = (0, f.metadata()?.len());
+    if f.read_exact(&mut h).is_ok() && h.starts_with(b"ID3") {
+        let at = 10 + crate::codecs::synchsafe_u32(&h[6..10]) as u64;
+        f.seek(SeekFrom::Start(at))?;
+        if f.read_exact(&mut h).is_ok() && &h[4..8] == b"ftyp" {
+            base = at;
+            // such taggers add the old 128-byte tag at the end too, which isn't MP4 either
+            f.seek(SeekFrom::End(-128))?;
+            if f.read_exact(&mut h).is_ok() && h.starts_with(b"TAG") {
+                end = (end - 128).max(base);
+            }
+        }
+    }
+    f.seek(SeekFrom::Start(base))?;
+    Ok((base, end - base))
+}
+
 fn probe(path: &Path) -> Result<ProbeResult, String> {
-    let src = MediaSourceStream::new(Box::new(File::open(path).map_err(|e| format!("{}: {e}", path.display()))?), Default::default());
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut f = File::open(path).map_err(err)?;
+    let (base, len) = mp4_after_id3(&mut f).map_err(err)?;
+    let src = MediaSourceStream::new(Box::new(Part { f, base, len }), Default::default());
     let mut hint = Hint::new();
     if let Some(e) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(e);

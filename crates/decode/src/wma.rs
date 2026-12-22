@@ -174,7 +174,10 @@ impl Header {
         } else if *g == guid(HEADER_EXT) {
             let n = le(b, 18, 4) as usize;
             for (g, body) in objects(b.get(22..22 + n).unwrap_or(&[])) {
-                self.object(&g, body);
+                // one inside another is a broken file, and enough of them would overflow the stack
+                if g != guid(HEADER_EXT) {
+                    self.object(&g, body);
+                }
             }
         } else if *g == guid(METADATA) || *g == guid(METADATA_LIB) {
             // records: language (lib only, else reserved), stream, name length, type, data length, name, data

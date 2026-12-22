@@ -491,6 +491,8 @@ mod jni_glue {
     /// Entry point invoked by `android.app.NativeActivity` (`MainActivity`) to run the Rust `egui` UI.
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
+        static ACTIVITIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let this = ACTIVITIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let data_dir = app
             .internal_data_path()
             .unwrap_or_else(|| PathBuf::from("/data/user/0/app.carplayer/files"));
@@ -548,11 +550,13 @@ mod jni_glue {
             Err(_) => log("eframe ended in a panic (logged above)"),
             Ok(Ok(())) => {}
         }
-        // the Activity these hooks call into is gone; the next one sets its own
-        ctx.set_screen_on_hook(Arc::new(|_| {}));
-        ctx.set_delete_hook(Arc::new(|_| {}));
-        ctx.set_platform_hook(Arc::new(|_, _| {}));
-        ctx.set_file_hook(Arc::new(|_| {}));
+        // the Activity these hooks call into is gone; if a new one has started already, they are that one's
+        if ACTIVITIES.load(std::sync::atomic::Ordering::SeqCst) == this {
+            ctx.set_screen_on_hook(Arc::new(|_| {}));
+            ctx.set_delete_hook(Arc::new(|_| {}));
+            ctx.set_platform_hook(Arc::new(|_, _| {}));
+            ctx.set_file_hook(Arc::new(|_| {}));
+        }
         log("UI closed with its Activity");
     }
 }

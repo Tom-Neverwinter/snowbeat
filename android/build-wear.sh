@@ -19,7 +19,7 @@ for i in ic_album ic_play ic_pause ic_skip_prev ic_skip_next thumb_up; do cp and
 "$BT/aapt2.exe" compile --dir $W/res -o $W/res.zip
 LIBRES=""
 for r in $D/res/*/; do n=$(basename "$r"); "$BT/aapt2.exe" compile --dir "$r" -o $W/lib-$n.zip; LIBRES="$LIBRES $W/lib-$n.zip"; done
-"$BT/aapt2.exe" link -o $W/base.apk --manifest android/wear/AndroidManifest.xml -I "$JAR" --java $W/gen --debug-mode \
+"$BT/aapt2.exe" link -o $W/base.apk --manifest android/wear/AndroidManifest.xml -I "$JAR" --java $W/gen \
     --extra-packages "$(cat $D/packages.txt)" $LIBRES -R $W/res.zip --auto-add-overlay
 LIBJARS=$(ls $D/jars/*.jar)
 javac -source 17 -target 17 -nowarn -Xlint:-options -classpath "$JAR;$(echo $LIBJARS | tr ' ' ';')" -d $W/classes $(find android/wear/java $W/gen -name '*.java')

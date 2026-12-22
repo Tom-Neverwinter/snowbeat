@@ -19,3 +19,5 @@ winit = { path = "vendor/winit" }
 # chelys-mp3 0.0.4 with joint stereo's two channels switching blocks together (see "Snowbeat patch"): Symphonia, which
 # plays our MP3s, drops every frame where they differ
 chelys-mp3 = { path = "vendor/chelys-mp3" }
+# symphonia-format-isomp4 0.5.5 that doesn't reserve gigabytes on a broken file's say-so (see "Snowbeat patch")
+symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }

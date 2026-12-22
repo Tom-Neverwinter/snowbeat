@@ -7,16 +7,19 @@ use std::path::{Path, PathBuf};
 
 pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf"];
 
+/// The library's songs by lowercased file name; several can share one.
+pub type ByName = HashMap<String, Vec<String>>;
+
 /// Reads track references from an `.m3u`, `.m3u8`, `.pls`, or `.xspf` file and resolves each entry against
 /// `playlist_path.parent()` or `known_by_filename` (lowercased filename -> full library path).
-pub fn parse_playlist(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Result<Vec<PathBuf>, String> {
+pub fn parse_playlist(playlist_path: &Path, known_by_filename: &ByName) -> Result<Vec<PathBuf>, String> {
     Ok(playlist_entries(playlist_path, known_by_filename)?.into_iter().filter_map(|(_, p)| p).collect())
 }
 
 /// Every entry of a playlist file as written, with the song it resolves to on this device (None: a stream URL,
 /// or a song that isn't here, say not copied from the PC yet). A file that isn't there has none; one that can't be
 /// read is an error, so nobody saves over it as if it were empty.
-pub fn playlist_entries(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Result<Vec<(String, Option<PathBuf>)>, String> {
+pub fn playlist_entries(playlist_path: &Path, known_by_filename: &ByName) -> Result<Vec<(String, Option<PathBuf>)>, String> {
     let bytes = match std::fs::read(playlist_path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -171,7 +174,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn resolve_entry(raw: &str, base_dir: &Path, known_by_filename: &HashMap<String, String>) -> Option<PathBuf> {
+fn resolve_entry(raw: &str, base_dir: &Path, known_by_filename: &ByName) -> Option<PathBuf> {
     let mut s = raw.trim().to_string();
     if s.starts_with("http://") || s.starts_with("https://") {
         return None;
@@ -200,5 +203,10 @@ fn resolve_entry(raw: &str, base_dir: &Path, known_by_filename: &HashMap<String,
 
     // Fallback for PC playlists synced to Android: match by filename against the indexed SQLite library
     let fname = norm.rsplit('/').next()?.to_ascii_lowercase();
-    known_by_filename.get(&fname).map(PathBuf::from)
+    // of several songs with that name ("01 Intro.mp3"), the one whose folders match the entry's furthest up
+    let alike = |p: &str| {
+        let p = p.replace('\\', "/");
+        p.rsplit('/').zip(norm.rsplit('/')).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count()
+    };
+    known_by_filename.get(&fname)?.iter().rev().max_by_key(|p| alike(p)).map(PathBuf::from)
 }
