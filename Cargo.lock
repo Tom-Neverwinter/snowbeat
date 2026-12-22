@@ -2367,6 +2367,7 @@ version = "0.1.0"
 dependencies = [
  "flacenc",
  "mp3lame-encoder",
+ "ndk-sys",
  "opus-pure",
 ]
 

@@ -2,7 +2,7 @@
 name = "player-encode"
 version = "0.1.0"
 edition = "2024"
-description = "Audio encoders (MP3, ALAC, FLAC, Opus, WAV, AIFF, TTA) with tags, reusable outside the player"
+description = "Audio encoders (MP3, ALAC, AAC on Android, FLAC, Opus, WAV, AIFF, TTA) with tags, reusable outside the player"
 
 [features]
 default = ["mp3"]
@@ -13,3 +13,7 @@ mp3 = ["dep:mp3lame-encoder"]
 flacenc = { version = "=0.5.1", default-features = false }
 mp3lame-encoder = { version = "=0.3.0", optional = true }
 opus-pure = "=0.2.6"
+
+# AAC through Android's own encoder (aac.rs)
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = { version = "=0.6.0", features = ["media"] }

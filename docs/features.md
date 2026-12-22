@@ -217,6 +217,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Set a track as ringtone/notification sound** *(BP)*
 - [x] ✅ **Open the file location** / show file path *(BP)*
 - [x] ✅ **Split the encoders into their own crate** (`encode.rs`), so the SDR/trunking project can reuse them *(New)*
+- [x] ✅ **Convert to AAC (M4A 256 kbps)** with the phone's own encoder (MediaCodec) *(New)*: Android only, gapless and tagged; checked on the Pixel
 
 ## 15. Left out by default (tick to bring back)
 - [ ] **Chromecast / casting**: outside your allowed integrations *(PA, BP)*

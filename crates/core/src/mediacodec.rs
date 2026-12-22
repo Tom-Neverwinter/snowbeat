@@ -181,12 +181,7 @@ impl FormatDecoder for Mc {
 
 #[cfg(test)]
 mod tests {
-    /// On the phone (adb): an E-AC-3 5.1 file (made with ffmpeg, pushed to /data/local/tmp) plays through the
-    /// fallback, at its length, with a seek.
-    #[test]
-    #[ignore]
-    fn eac3_through_android() {
-        crate::engine::Engine::new();
+    fn start_binder() {
         // a bare program has no binder threads for the codec service's replies (an app has them from Java)
         unsafe extern "C" {
             fn dlopen(name: *const std::os::raw::c_char, flags: i32) -> *mut std::ffi::c_void;
@@ -197,6 +192,15 @@ mod tests {
             assert!(!f.is_null());
             std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn()>(f)();
         }
+    }
+
+    /// On the phone (adb): an E-AC-3 5.1 file (made with ffmpeg, pushed to /data/local/tmp) plays through the
+    /// fallback, at its length, with a seek.
+    #[test]
+    #[ignore]
+    fn eac3_through_android() {
+        crate::engine::Engine::new();
+        start_binder();
         player_decode::set_log(|m| eprintln!("{m}"));
         for f in ["t51.eac3", "t51.mka", "t51.mp4"] {
             println!("{f}: {:?}", super::open(std::path::Path::new(&format!("/data/local/tmp/{f}"))).map(|o| o.rate));
@@ -215,5 +219,40 @@ mod tests {
         let m: usize = std::iter::from_fn(|| d.next()).map(|b| b.len() / 2).sum();
         println!("after seek to 3 s: {:.2} s left", m as f64 / d.rate as f64);
         assert!((m as f64 / d.rate as f64 - 2.0).abs() < 0.2);
+    }
+
+    /// On the phone (adb): AAC from Android's encoder comes back through our decoder at the same length, lined up
+    /// with the original to the sample, and tagged.
+    #[test]
+    #[ignore]
+    fn aac_through_android_and_back() {
+        use player_encode::{EncodeFormat, Tags, encode_pcm};
+        start_binder();
+        let dst = std::path::Path::new("/data/local/tmp/aac-test.m4a");
+        for (rate, out_rate) in [(44_100u32, 44_100u32), (48_000, 48_000), (96_000, 48_000)] {
+            // a rising sweep: only one lag lines it up
+            let n = rate as usize * 5 + 333;
+            let pcm: Vec<f32> = (0..n)
+                .flat_map(|i| {
+                    let t = i as f64 / rate as f64;
+                    let v = (std::f64::consts::TAU * (200.0 * t + 300.0 * t * t)).sin() as f32 * 0.4;
+                    [v, v * 0.5]
+                })
+                .collect();
+            let tags = Tags { title: "Sweep".into(), artist: "Ann".into(), ..Default::default() };
+            encode_pcm(&pcm, rate, &tags, dst, EncodeFormat::M4aAac { kbps: 256 }).unwrap();
+            let mut d = crate::decode::Decoder::open(dst).unwrap();
+            assert_eq!((d.rate, d.tags.title.as_str(), d.tags.artist.as_str()), (out_rate, "Sweep", "Ann"));
+            let lead = d.tags.gapless_lead;
+            let got: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+            let want = player_encode::resample_stereo(&pcm, rate, out_rate);
+            let at = out_rate as usize; // compare a second, from 1 s in
+            let err = |lag: i64| (0..at).map(|i| (got[((at + i) as i64 + lag) as usize * 2] - want[(at + i) * 2]).powi(2) as f64).sum::<f64>();
+            let best = (-4000..=4000).min_by(|a, b| err(*a).total_cmp(&err(*b))).unwrap();
+            let rms = (err(best) / at as f64).sqrt();
+            println!("{rate}: lead {lead}, {} of {} frames, lag {best}, error rms {rms:.5}, {} bytes", got.len() / 2, want.len() / 2, std::fs::metadata(dst).unwrap().len());
+            assert_eq!((got.len(), best), (want.len(), 0));
+            assert!(rms < 0.01);
+        }
     }
 }

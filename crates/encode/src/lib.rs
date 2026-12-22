@@ -2,6 +2,7 @@
 //! - **MP3 (`.mp3`)**: LAME CBR/VBR (`192` / `256` / `320` kbps) with ID3v2.3 metadata and LAME gapless frame.
 //! - **M4A Apple Lossless (`.m4a`)**: pure-Rust compressing ALAC encoder (adaptive Rice + 4th-order LMS predictor)
 //!   inside an ISO-BMFF MP4 container with `udta/meta/ilst` iTunes metadata atoms.
+//! - **M4A AAC-LC (`.m4a`)**: Android only, through the phone's own encoder (MediaCodec), in the same container.
 //! - **FLAC (`.flac`)**: pure-Rust lossless FLAC (`flacenc`) with injected `VORBIS_COMMENT` metadata block & MD5.
 //! - **Opus (`.opus`, `.ogg`, `.caf`)**: pure-Rust RFC 6716 / RFC 7845 Opus (`opus-pure`) in Ogg and Apple CAF
 //!   containers with automatic 48 kHz resampling and sample-accurate gapless pre-skip/end-trim.
@@ -21,6 +22,8 @@ use opus_pure::{
     Application, CafOpusWriter, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead, OpusTags,
 };
 
+#[cfg(target_os = "android")]
+mod aac;
 pub mod tta;
 mod tags;
 pub use tags::Tags;
@@ -30,6 +33,8 @@ use tta::{TtaFilter, TtaRice};
 pub enum EncodeFormat {
     Mp3 { kbps: u32 },
     M4aAlac,
+    /// Android only: the phone's own encoder.
+    M4aAac { kbps: u32 },
     Flac,
     Opus { kbps: u32 },
     OggOpus { kbps: u32 },
@@ -44,6 +49,8 @@ pub enum EncodeFormat {
 pub const ALL_PRESETS: &[EncodeFormat] = &[
     EncodeFormat::Mp3 { kbps: 320 },
     EncodeFormat::Mp3 { kbps: 192 },
+    #[cfg(target_os = "android")]
+    EncodeFormat::M4aAac { kbps: 256 },
     EncodeFormat::M4aAlac,
     EncodeFormat::Flac,
     EncodeFormat::Opus { kbps: 192 },
@@ -60,7 +67,7 @@ impl EncodeFormat {
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Mp3 { .. } => "mp3",
-            Self::M4aAlac => "m4a",
+            Self::M4aAlac | Self::M4aAac { .. } => "m4a",
             Self::Flac => "flac",
             Self::Opus { .. } => "opus",
             Self::OggOpus { .. } => "ogg",
@@ -76,6 +83,7 @@ impl EncodeFormat {
             Self::Mp3 { kbps: 320 } => "MP3 320 kbps",
             Self::Mp3 { .. } => "MP3 192 kbps",
             Self::M4aAlac => "M4A (ALAC Lossless)",
+            Self::M4aAac { .. } => "M4A (AAC 256 kbps)",
             Self::Flac => "FLAC (Lossless)",
             Self::Opus { .. } => "Opus (.opus 192k)",
             Self::OggOpus { .. } => "Ogg (.ogg Opus 192k)",
@@ -93,6 +101,7 @@ impl EncodeFormat {
             Self::Mp3 { kbps: 320 } => "mp3_320",
             Self::Mp3 { .. } => "mp3_192",
             Self::M4aAlac => "m4a_alac",
+            Self::M4aAac { .. } => "m4a_aac_256",
             Self::Flac => "flac",
             Self::Opus { .. } => "opus_192",
             Self::OggOpus { .. } => "ogg_192",
@@ -172,6 +181,10 @@ pub fn encode_pcm_with_progress(
         #[cfg(not(feature = "mp3"))]
         EncodeFormat::Mp3 { .. } => Err("MP3 encoding needs player-encode's `mp3` feature (LAME)".to_string()),
         EncodeFormat::M4aAlac => encode_m4a_alac(samples_stereo, rate, tags, &tmp, progress),
+        #[cfg(target_os = "android")]
+        EncodeFormat::M4aAac { kbps } => encode_m4a_aac(samples_stereo, rate, tags, &tmp, kbps, progress),
+        #[cfg(not(target_os = "android"))]
+        EncodeFormat::M4aAac { .. } => Err("AAC encoding uses Android's encoder; not available here".to_string()),
         EncodeFormat::Flac => encode_flac(samples_stereo, rate, tags, &tmp, progress),
         EncodeFormat::Opus { kbps } | EncodeFormat::OggOpus { kbps } => {
             encode_ogg_opus(samples_stereo, rate, tags, &tmp, kbps, progress)
@@ -363,8 +376,9 @@ fn build_id3v23(tags: &Tags) -> Vec<u8> {
 // 1. MP3 Encoder (`mp3lame-encoder` + ID3v2.3 + LAME Gapless Frame)
 // =============================================================================
 
-#[cfg(feature = "mp3")]
-fn nearest_mp3_rate(rate: u32) -> u32 {
+/// The nearest rate MP3 and AAC-LC both have.
+#[cfg(any(feature = "mp3", target_os = "android"))]
+fn nearest_lossy_rate(rate: u32) -> u32 {
     const VALID: [u32; 9] = [8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000];
     if VALID.contains(&rate) {
         rate
@@ -384,7 +398,7 @@ fn encode_mp3(
     kbps: u32,
     progress: Option<&dyn Fn(f32)>,
 ) -> Result<(), String> {
-    let mp3_rate = nearest_mp3_rate(rate);
+    let mp3_rate = nearest_lossy_rate(rate);
     let resampled;
     let pcm = if mp3_rate != rate {
         resampled = resample_stereo(samples, rate, mp3_rate);
@@ -1004,7 +1018,8 @@ fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_mp4_ilst(tags: &Tags) -> Vec<u8> {
+/// `gapless`: the encoder's (delay, end padding, real length) in samples, written as `iTunSMPB`.
+fn build_mp4_ilst(tags: &Tags, gapless: Option<(u32, u32, u64)>) -> Vec<u8> {
     let mut items = Vec::new();
     let mut push_utf8 = |atom: &[u8; 4], val: &str| {
         let val = val.trim();
@@ -1034,6 +1049,14 @@ fn build_mp4_ilst(tags: &Tags) -> Vec<u8> {
         trk[10..12].copy_from_slice(&(tags.track as u16).to_be_bytes());
         let data_box = mp4_box(b"data", &trk);
         items.extend_from_slice(&mp4_box(b"trkn", &data_box));
+    }
+    if let Some((delay, pad, valid)) = gapless {
+        let mut body = mp4_box(b"mean", b"\0\0\0\0com.apple.iTunes");
+        body.extend_from_slice(&mp4_box(b"name", b"\0\0\0\0iTunSMPB"));
+        let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0]; // UTF-8, locale 0
+        data.extend_from_slice(format!(" 00000000 {delay:08X} {pad:08X} {valid:016X}{}", " 00000000".repeat(8)).as_bytes());
+        body.extend_from_slice(&mp4_box(b"data", &data));
+        items.extend_from_slice(&mp4_box(b"----", &body));
     }
     if items.is_empty() {
         return Vec::new();
@@ -1091,6 +1114,80 @@ fn encode_m4a_alac(
         0
     };
 
+    // the MagicCookie (4 + 24 bytes)
+    let mut cookie = Vec::with_capacity(28);
+    cookie.extend_from_slice(&0u32.to_be_bytes()); // version + flags = 0
+    cookie.extend_from_slice(&(ALAC_FRAME_LEN as u32).to_be_bytes());
+    cookie.push(0); // compatible_version = 0
+    cookie.push(16); // bit_depth = 16
+    cookie.push(ALAC_PB as u8);
+    cookie.push(ALAC_MB as u8);
+    cookie.push(ALAC_KB as u8);
+    cookie.push(2); // num_channels = 2
+    cookie.extend_from_slice(&255u16.to_be_bytes()); // max_run = 255
+    cookie.extend_from_slice(&max_frame_bytes.to_be_bytes());
+    cookie.extend_from_slice(&avg_bitrate.to_be_bytes());
+    cookie.extend_from_slice(&rate.to_be_bytes());
+    let inner_alac = mp4_box(b"alac", &cookie);
+    write_m4a(&packets, &pkt_frame_counts, rate, b"alac", &inner_alac, tags, None, dst)
+}
+
+#[cfg(target_os = "android")]
+fn encode_m4a_aac(
+    samples: &[f32],
+    rate: u32,
+    tags: &Tags,
+    dst: &Path,
+    kbps: u32,
+    progress: Option<&dyn Fn(f32)>,
+) -> Result<(), String> {
+    let aac_rate = nearest_lossy_rate(rate);
+    let resampled;
+    let pcm = if aac_rate != rate {
+        resampled = resample_stereo(samples, rate, aac_rate);
+        &resampled[..]
+    } else {
+        samples
+    };
+    let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();
+    let enc = aac::encode(&pcm, aac_rate, kbps, progress)?;
+    let valid = (pcm.len() / 2) as u64;
+    let pad = (enc.packets.len() as u64 * 1024).saturating_sub(enc.delay as u64 + valid) as u32;
+    let max = enc.packets.iter().map(Vec::len).max().unwrap_or(0) as u32;
+    let esds = build_esds(&enc.config, max, kbps * 1000);
+    let counts = vec![1024; enc.packets.len()];
+    write_m4a(&enc.packets, &counts, aac_rate, b"mp4a", &esds, tags, Some((enc.delay, pad, valid)), dst)
+}
+
+/// MP4's `esds` box (ISO 14496-1 descriptors) for AAC with this AudioSpecificConfig.
+#[cfg(target_os = "android")]
+fn build_esds(config: &[u8], max_packet: u32, bits_per_sec: u32) -> Vec<u8> {
+    // descriptor: tag, length, body (an AAC config is a few bytes, so every length fits in one byte)
+    let desc = |tag: u8, body: &[u8]| [&[tag, body.len() as u8], body].concat();
+    let mut dec = vec![0x40, 0x15]; // MPEG-4 audio, audio stream
+    dec.extend_from_slice(&max_packet.to_be_bytes()[1..]); // decoder buffer, 24 bits
+    dec.extend_from_slice(&bits_per_sec.to_be_bytes()); // peak
+    dec.extend_from_slice(&bits_per_sec.to_be_bytes()); // average
+    dec.extend_from_slice(&desc(5, config));
+    let es = [&[0, 1, 0][..], &desc(4, &dec), &desc(6, &[2])].concat(); // ES_ID 1
+    mp4_box(b"esds", &[&[0; 4][..], &desc(3, &es)].concat())
+}
+
+/// An M4A file, `moov` first: one packet per chunk, `codec`'s sample entry holding its `setup` box.
+#[allow(clippy::too_many_arguments)]
+fn write_m4a(
+    packets: &[Vec<u8>],
+    pkt_frame_counts: &[u32],
+    rate: u32,
+    codec: &[u8; 4],
+    setup: &[u8],
+    tags: &Tags,
+    gapless: Option<(u32, u32, u64)>,
+    dst: &Path,
+) -> Result<(), String> {
+    let total_frames: u64 = pkt_frame_counts.iter().map(|&n| u64::from(n)).sum();
+    let total_pkt_bytes: u64 = packets.iter().map(|p| p.len() as u64).sum();
+
     // Build `ftyp`
     let mut ftyp_body = Vec::with_capacity(20);
     ftyp_body.extend_from_slice(b"M4A ");
@@ -1144,39 +1241,24 @@ fn encode_m4a_alac(
         dref.extend_from_slice(&url_box);
         let dinf_box = mp4_box(b"dinf", &mp4_box(b"dref", &dref));
 
-        // `stsd` -> `alac` AudioSampleEntry -> inner `alac` MagicCookie (4 + 24 = 28 bytes payload)
-        let mut cookie = Vec::with_capacity(28);
-        cookie.extend_from_slice(&0u32.to_be_bytes()); // version + flags = 0
-        cookie.extend_from_slice(&(ALAC_FRAME_LEN as u32).to_be_bytes());
-        cookie.push(0); // compatible_version = 0
-        cookie.push(16); // bit_depth = 16
-        cookie.push(ALAC_PB as u8);
-        cookie.push(ALAC_MB as u8);
-        cookie.push(ALAC_KB as u8);
-        cookie.push(2); // num_channels = 2
-        cookie.extend_from_slice(&255u16.to_be_bytes()); // max_run = 255
-        cookie.extend_from_slice(&max_frame_bytes.to_be_bytes());
-        cookie.extend_from_slice(&avg_bitrate.to_be_bytes());
-        cookie.extend_from_slice(&rate.to_be_bytes());
-        let inner_alac = mp4_box(b"alac", &cookie);
-
+        // `stsd` -> AudioSampleEntry -> the codec's own setup box
         let mut sample_entry = vec![0u8; 28];
         sample_entry[6..8].copy_from_slice(&1u16.to_be_bytes()); // data_reference_index = 1
         sample_entry[16..18].copy_from_slice(&2u16.to_be_bytes()); // channelcount = 2
         sample_entry[18..20].copy_from_slice(&16u16.to_be_bytes()); // samplesize = 16
         sample_entry[24..28].copy_from_slice(&((rate.min(65535)) << 16).to_be_bytes());
-        sample_entry.extend_from_slice(&inner_alac);
-        let alac_entry = mp4_box(b"alac", &sample_entry);
+        sample_entry.extend_from_slice(setup);
+        let entry = mp4_box(codec, &sample_entry);
 
-        let mut stsd = Vec::with_capacity(8 + alac_entry.len());
+        let mut stsd = Vec::with_capacity(8 + entry.len());
         stsd.extend_from_slice(&0u32.to_be_bytes());
         stsd.extend_from_slice(&1u32.to_be_bytes());
-        stsd.extend_from_slice(&alac_entry);
+        stsd.extend_from_slice(&entry);
         let stsd_box = mp4_box(b"stsd", &stsd);
 
         // `stts` (run-length compressed sample durations)
         let mut stts_runs: Vec<(u32, u32)> = Vec::new();
-        for &fc in &pkt_frame_counts {
+        for &fc in pkt_frame_counts {
             if let Some(last) = stts_runs.last_mut()
                 && last.1 == fc
             {
@@ -1213,7 +1295,7 @@ fn encode_m4a_alac(
         stco.extend_from_slice(&(packets.len() as u32).to_be_bytes());
 
         let mut running_off = mdat_data_offset;
-        for pkt in &packets {
+        for pkt in packets {
             let plen = pkt.len() as u32;
             stsz.extend_from_slice(&plen.to_be_bytes());
             stco.extend_from_slice(&running_off.to_be_bytes());
@@ -1247,7 +1329,7 @@ fn encode_m4a_alac(
         trak_body.extend_from_slice(&mdia_box);
         let trak_box = mp4_box(b"trak", &trak_body);
 
-        let udta_box = build_mp4_ilst(tags);
+        let udta_box = build_mp4_ilst(tags, gapless);
         let mut moov_body = Vec::with_capacity(mvhd_box.len() + trak_box.len() + udta_box.len());
         moov_body.extend_from_slice(&mvhd_box);
         moov_body.extend_from_slice(&trak_box);
@@ -1266,7 +1348,7 @@ fn encode_m4a_alac(
     let mdat_size = (8 + total_pkt_bytes) as u32;
     out.write_all(&mdat_size.to_be_bytes()).map_err(|e| e.to_string())?;
     out.write_all(b"mdat").map_err(|e| e.to_string())?;
-    for pkt in &packets {
+    for pkt in packets {
         out.write_all(pkt).map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())
