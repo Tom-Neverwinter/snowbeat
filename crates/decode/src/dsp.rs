@@ -306,16 +306,20 @@ pub struct Limiter {
     held: Vec<f32>,
     held_sum: f64,
     gain: f32,
+    /// Let samples up to full scale through: bit-perfect output, where a song's own peaks are not to be touched.
+    full_scale: bool,
     /// Frames in a row (at least) that needed no limiting.
     calm: usize,
 }
 
 impl Limiter {
-    const CEILING: f32 = 0.95;
+    fn ceiling(&self) -> f32 {
+        if self.full_scale { 1.0 } else { 0.95 }
+    }
 
     fn reset(&mut self, rate: u32) {
         let ahead = (rate as usize / 500).max(1);
-        *self = Limiter { rate, ahead, delay: vec![0.0; ahead * 2], needs: vec![1.0; ahead], least: 1.0, held: vec![1.0; ahead], held_sum: ahead as f64, gain: 1.0, ..Default::default() };
+        *self = Limiter { full_scale: self.full_scale, rate, ahead, delay: vec![0.0; ahead * 2], needs: vec![1.0; ahead], least: 1.0, held: vec![1.0; ahead], held_sum: ahead as f64, gain: 1.0, ..Default::default() };
     }
 
     pub fn process(&mut self, o: &mut [f32], rate: u32) {
@@ -324,8 +328,9 @@ impl Limiter {
         }
         for block in o.chunks_mut(BLOCK) {
             // most music never needs limiting: once nothing held asks for less gain, only the delay is left to do
+            let ceiling = self.ceiling();
             let idle = self.gain == 1.0 && self.calm > self.ahead * 2;
-            if idle && !block.iter().fold(false, |over, x| over | (x.abs() > Self::CEILING)) {
+            if idle && !block.iter().fold(false, |over, x| over | (x.abs() > ceiling)) {
                 self.delay_only(block);
             } else {
                 self.limit(block);
@@ -349,6 +354,7 @@ impl Limiter {
     /// In short passes over a few frames at a time, each simple enough for the CPU to do several at once.
     fn limit(&mut self, mut o: &mut [f32]) {
         const N: usize = 64;
+        let ceiling = self.ceiling();
         let release = 1.0 - (-1.0 / (0.15 * self.rate as f32)).exp();
         let per_frame = 1.0 / self.ahead as f64;
         while o.len() >= 2 {
@@ -362,7 +368,7 @@ impl Limiter {
             let gains = &mut gains[..n];
             for (g, fr) in gains.iter_mut().zip(&*part) {
                 let peak = fr[0].abs().max(fr[1].abs());
-                *g = if peak > Self::CEILING { Self::CEILING / peak } else { 1.0 };
+                *g = if peak > ceiling { ceiling / peak } else { 1.0 };
             }
             // the least gain needed over the look-ahead
             for (g, needs) in gains.iter_mut().zip(&mut self.needs[ring.clone()]) {
@@ -676,6 +682,11 @@ impl Dsp {
         for block in o.chunks_mut(BLOCK) {
             run_filters(&mut self.filters, block);
         }
+    }
+
+    /// Bit-perfect output: the limiter only acts on what is over full scale (a boost), and changes nothing else.
+    pub fn set_full_scale(&mut self, on: bool) {
+        self.limiter.full_scale = on;
     }
 
     /// The peak limiter, last in the chain and always on (see [`Limiter`]).

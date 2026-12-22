@@ -223,10 +223,21 @@ fn rewrite_mp3(data: &[u8], edit: &TagEdit) -> Result<Vec<u8>, String> {
             frames.push((id, fl, b.to_vec()));
             i += 10 + len;
         }
+        // stopping before the padding means the sizes were read wrong (old iTunes wrote 2.4 tags with 2.3's sizes):
+        // the frames after this would be lost
+        if body[i.min(body.len())..].iter().any(|&b| b != 0) || frames.iter().any(|f: &([u8; 4], _, _)| !f.0.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())) {
+            return Err("this file's ID3 tag isn't laid out as it should be; not rewritten".into());
+        }
         (ver == 4, frames, end + if ver == 4 && flags & 0x10 != 0 { 10 } else { 0 })
     } else {
         (false, Vec::new(), 0)
     };
+    // another format under an .mp3 name: a tag in front would make it unreadable
+    let audio = data.get(audio_at..).unwrap_or_default();
+    const OTHERS: [&[u8]; 8] = [b"RIFF", b"OggS", b"fLaC", b"MAC ", b"wvpk", b"TTA1", b"FORM", b"\x30\x26\xb2\x75"];
+    if OTHERS.iter().any(|m| audio.starts_with(m)) || audio.get(4..8) == Some(b"ftyp") {
+        return Err("this file isn't an MP3, whatever its name says; not rewritten".into());
+    }
     let text = |v: &str| -> Vec<u8> {
         if v4 {
             let mut b = vec![3u8];
@@ -295,5 +306,30 @@ mod tests {
         let mut mp3 = b"ID3\x04\x00\x10\x00\x00\x00\x00".to_vec();
         mp3.truncate(10);
         assert!(rewrite_mp3(&mp3, &edit).is_err());
+    }
+
+    #[test]
+    fn odd_tags_and_other_formats_are_refused_whole() {
+        let edit = TagEdit { text: vec![(Field::Title, "x".into())], ..Default::default() };
+        let tag = |ver: u8, size: [u8; 4], len: usize| {
+            let mut body = b"TIT2".to_vec();
+            body.extend(size);
+            body.extend([0, 0]);
+            body.extend(vec![0u8; 1]);
+            body.extend(vec![b'a'; len - 1]);
+            body.extend(b"TPE1\0\0\0\x02\0\0\0b");
+            body.extend([0u8; 32]);
+            let mut f = b"ID3".to_vec();
+            f.extend([ver, 0, 0]);
+            f.extend(to_syncsafe(body.len()));
+            f.extend(body);
+            f.extend(b"\xff\xfb\x90\x00audio");
+            f
+        };
+        // 128 bytes, written as 2.4 wants it, and as old iTunes did: that one would have lost the artist
+        assert!(rewrite_mp3(&tag(4, [0, 0, 1, 0], 128), &edit).unwrap().windows(4).any(|w| w == b"TPE1"));
+        assert!(rewrite_mp3(&tag(4, [0, 0, 0, 128], 128), &edit).is_err());
+        assert!(rewrite_mp3(b"\0\0\0\x18ftypM4A ....", &edit).is_err());
+        assert!(rewrite_mp3(b"OggS........", &edit).is_err());
     }
 }

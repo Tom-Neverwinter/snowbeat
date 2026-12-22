@@ -40,7 +40,7 @@ pub struct TrackState {
 
 impl TrackState {
     #[allow(clippy::single_match)]
-    pub fn new(track_num: usize, trak: &TrakAtom) -> Self {
+    pub fn new(track_num: usize, trak: &TrakAtom, movie_timescale: u32) -> Self {
         let mut codec_params = CodecParameters::new();
 
         codec_params
@@ -49,6 +49,17 @@ impl TrackState {
 
         // Fill the codec parameters using the sample description atom.
         trak.mdia.minf.stbl.stsd.fill_codec_params(&mut codec_params);
+
+        // Snowbeat patch: the encoder's delay and padding, from the edit list, in the track's own time units.
+        if let Some(elst) = trak.edts.as_ref().and_then(|e| e.elst.as_ref()) {
+            let mdhd = &trak.mdia.mdhd;
+            if let Some((delay, padding)) =
+                elst.delay_and_padding(movie_timescale, mdhd.timescale, mdhd.duration)
+            {
+                codec_params.with_delay(delay);
+                codec_params.padding = padding;
+            }
+        }
 
         Self { codec_params, track_num, cur_seg: 0, next_sample: 0, next_sample_pos: 0 }
     }
@@ -461,7 +472,7 @@ impl FormatReader for IsoMp4Reader {
             .traks
             .iter()
             .enumerate()
-            .map(|(t, trak)| TrackState::new(t, trak))
+            .map(|(t, trak)| TrackState::new(t, trak, moov.mvhd.timescale))
             .collect::<Vec<TrackState>>();
 
         // Instantiate a Tracks for all tracks above.

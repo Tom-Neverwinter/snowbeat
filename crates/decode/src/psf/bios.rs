@@ -131,7 +131,8 @@ impl Psx {
 
     /// Calls guest code from the kernel and runs it until it returns.
     pub(super) fn call_guest(&mut self, func: u32, args: &[u32]) -> u32 {
-        if func == 0 || self.k.abort {
+        // an event handler that raises its own event would go on until the stack overflows
+        if func == 0 || self.k.abort || self.k.depth > 8 {
             return 0;
         }
         let (pc, next, ra) = (self.pc, self.next_pc, self.r[31]);

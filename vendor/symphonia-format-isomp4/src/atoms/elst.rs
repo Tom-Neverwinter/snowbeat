@@ -5,6 +5,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::convert::TryFrom;
+
 use symphonia_core::errors::{decode_error, Result};
 use symphonia_core::io::ReadBytes;
 use symphonia_core::util::bits;
@@ -27,6 +29,27 @@ pub struct ElstEntry {
 pub struct ElstAtom {
     header: AtomHeader,
     entries: Vec<ElstEntry>,
+}
+
+impl ElstAtom {
+    /// Snowbeat patch: for the usual list of one edit, how many units of the media come before what it shows, and how
+    /// many after (unknown without a duration).
+    pub fn delay_and_padding(
+        &self,
+        movie_timescale: u32,
+        media_timescale: u32,
+        media_duration: u64,
+    ) -> Option<(u32, Option<u32>)> {
+        let [edit] = self.entries.as_slice() else { return None };
+        let delay = u32::try_from(edit.media_time).ok()?;
+        let shown = u128::from(edit.segment_duration) * u128::from(media_timescale)
+            / u128::from(movie_timescale.max(1));
+        let padding = (shown > 0)
+            .then(|| u128::from(media_duration).checked_sub(shown + u128::from(delay)))
+            .flatten()
+            .and_then(|p| u32::try_from(p).ok());
+        Some((delay, padding))
+    }
 }
 
 impl Atom for ElstAtom {

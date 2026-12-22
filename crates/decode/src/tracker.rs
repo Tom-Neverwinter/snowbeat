@@ -14,6 +14,10 @@ const RATE: u32 = 48_000;
 pub const EXTENSIONS: [&str; 4] = ["mod", "xm", "s3m", "it"];
 
 fn load(path: &Path) -> Result<Module, String> {
+    // camcorders name their videos .mod too: gigabytes, where modules are a few megabytes at most
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 64 << 20) {
+        return Err(format!("{}: too big for a tracker module", path.display()));
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Module::load(&bytes).map_err(|e| format!("{}: not a tracker module ({e:?})", path.display()))
 }

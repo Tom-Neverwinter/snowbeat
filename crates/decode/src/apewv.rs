@@ -1,10 +1,10 @@
 //! Monkey's Audio (.ape, with ape-decoder) and WavPack (.wv, with wavicle): both pure Rust, both with APEv2 tags.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Seek, SeekFrom, Read};
 use std::path::Path;
 
-use crate::codecs::{FormatDecoder, OpenedCustom};
+use crate::codecs::{FormatDecoder, OpenedCustom, read_at};
 use crate::decode::{TagRead, Tags};
 
 /// APEv2 tags (both formats use them; keys like "Title", "Album Artist", "REPLAYGAIN_TRACK_GAIN").
@@ -30,6 +30,11 @@ fn to_stereo(pcm: &[i32], channels: usize, bits: u32, float: bool) -> Vec<f32> {
         1 => pcm.iter().flat_map(|&s| [f(s); 2]).collect(),
         _ => pcm.chunks_exact(channels).flat_map(|c| [f(c[0]), f(c[1])]).collect(),
     }
+}
+
+/// What plays for a damaged block of `n` samples: the song goes on after it, in time.
+fn silence(n: usize, skip: &mut usize) -> Vec<f32> {
+    vec![0.0; n.min(1 << 20).saturating_sub(std::mem::take(skip)) * 2]
 }
 
 pub fn open_ape(path: &Path) -> Result<OpenedCustom, String> {
@@ -63,8 +68,20 @@ impl FormatDecoder for ApeDec {
         if self.frame >= frames {
             return None;
         }
-        let bytes = self.dec.decode_frame(self.frame).map_err(|e| crate::log(&e.to_string())).ok()?;
+        let n = if self.frame + 1 == frames { i.final_frame_blocks } else { i.blocks_per_frame };
         self.frame += 1;
+        let bytes = match self.dec.decode_frame(self.frame - 1) {
+            Ok(b) => b,
+            // cut off or gone: the end
+            Err(e @ ape_decoder::ApeError::Io(_)) => {
+                crate::log(&e.to_string());
+                return None;
+            }
+            Err(e) => {
+                crate::log(&format!("a damaged APE frame plays as silence: {e}"));
+                return Some(silence(n as usize, &mut self.skip));
+            }
+        };
         let width = (bits as usize).div_ceil(8);
         let pcm: Vec<i32> = bytes
             .chunks_exact(width)
@@ -90,20 +107,28 @@ impl FormatDecoder for ApeDec {
 }
 
 pub fn open_wv(path: &Path) -> Result<OpenedCustom, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let err = |e: String| format!("{}: {e}", path.display());
+    let mut f = File::open(path).map_err(|e| err(e.to_string()))?;
+    let size = f.metadata().map_err(|e| err(e.to_string()))?.len();
+    // only the blocks' headers are read here: a whole album in one file is hundreds of megabytes.
     // each audio block: (byte offset, length, first sample, samples); blocks end where the tags begin
     let mut blocks = Vec::new();
-    let mut off = 0;
-    for b in wavicle::Blocks::new(&bytes) {
-        let Ok(b) = b else { break };
-        let len = b.header.ck_size as usize + 8;
-        if b.header.block_samples > 0 {
-            blocks.push((off, len, b.header.block_index, b.header.block_samples as u64));
+    let mut off = 0u64;
+    let mut head = [0u8; 32];
+    while f.seek(SeekFrom::Start(off)).is_ok() && f.read_exact(&mut head).is_ok() {
+        let Ok(h) = wavicle::BlockHeader::parse(&head) else { break };
+        let len = h.block_len();
+        if off + len as u64 > size {
+            break;
         }
-        off += len;
+        if h.block_samples > 0 {
+            blocks.push((off, len, h.block_index, h.block_samples as u64));
+        }
+        off += len as u64;
     }
-    let first = blocks.first().ok_or_else(|| format!("{}: no WavPack audio", path.display()))?;
-    let probe = wavicle::decode_stream(&bytes[first.0..first.0 + first.1]).map_err(|e| format!("{}: {e}", path.display()))?;
+    let first = blocks.first().ok_or_else(|| err("no WavPack audio".into()))?;
+    let probe = read_at(&mut f, first.0, first.1).map_err(|e| err(e.to_string()))?;
+    let probe = wavicle::decode_stream(&probe).map_err(|e| err(e.to_string()))?;
     if probe.channels > 2 {
         return Err(format!("{}: {}-channel WavPack isn't supported", path.display(), probe.channels));
     }
@@ -112,23 +137,30 @@ pub fn open_wv(path: &Path) -> Result<OpenedCustom, String> {
         rate: probe.sample_rate,
         frames,
         tags: ape_tags(path),
-        dec: Box::new(WvDec { bytes, blocks, next: 0, skip: 0, rate: probe.sample_rate }),
+        dec: Box::new(WvDec { f, blocks, next: 0, skip: 0, rate: probe.sample_rate }),
     })
 }
 
 struct WvDec {
     rate: u32,
-    bytes: Vec<u8>,
-    blocks: Vec<(usize, usize, u64, u64)>,
+    f: File,
+    blocks: Vec<(u64, usize, u64, u64)>,
     next: usize,
     skip: usize,
 }
 
 impl FormatDecoder for WvDec {
     fn next_stereo(&mut self) -> Option<Vec<f32>> {
-        let &(off, len, _, _) = self.blocks.get(self.next)?;
+        let &(off, len, _, n) = self.blocks.get(self.next)?;
         self.next += 1;
-        let d = wavicle::decode_stream(&self.bytes[off..off + len]).map_err(|e| crate::log(&e.to_string())).ok()?;
+        let bytes = read_at(&mut self.f, off, len).ok()?;
+        let d = match wavicle::decode_stream(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                crate::log(&format!("a damaged WavPack block plays as silence: {e}"));
+                return Some(silence(n as usize, &mut self.skip));
+            }
+        };
         let mut out = to_stereo(&d.samples, d.channels as usize, d.bits_per_sample, d.is_float);
         let drop = (std::mem::take(&mut self.skip) * 2).min(out.len());
         out.drain(..drop);

@@ -574,6 +574,18 @@ impl symphonia::core::io::MediaSource for Part {
     }
 }
 
+/// On the way to a seek's target (`skip` samples ahead), a packet is counted without decoding it: decoding two hours of
+/// a mix takes many seconds. The last 80 ms before the target are decoded, which is what Opus needs to settle.
+fn skip_opus(skip: &mut usize, pkt: &opus_pure::ogg::OggPacket, trim: &mut Trim, ch: usize) -> bool {
+    const SETTLE: usize = OPUS_RATE as usize * 80 / 1000;
+    if *skip < SETTLE + MAX_PACKET_SAMPLES {
+        return false;
+    }
+    let Ok(n) = opus_pure::packet::samples(&pkt.data, OPUS_RATE) else { return false };
+    *skip -= trim.keep_range(pkt, n * ch).len() / ch;
+    true
+}
+
 /// Where the MP4 is in a file that starts with an ID3 tag (an M4A renamed to .mp3 and tagged as one), as start and
 /// length; for any other file, all of it.
 fn mp4_after_id3(f: &mut File) -> std::io::Result<(u64, u64)> {
@@ -768,12 +780,23 @@ impl Decoder {
     }
 
     fn open_sym(path: &Path, verify: bool) -> Result<Self, String> {
-        Self::from_probe(probe(path)?, path, verify)
+        let mut d = Self::from_probe(probe(path)?, path, verify)?;
+        // an M4A tagged as an MP3: the probe began after that tag
+        if d.tags.title.is_empty()
+            && let Ok(mut f) = File::open(path)
+            && let Ok((base @ 1.., _)) = mp4_after_id3(&mut f)
+            && let Ok(mut tag) = crate::codecs::read_at(&mut f, 0, base as usize)
+        {
+            crate::codecs::parse_id3v2_text(&mut tag, &mut d.tags);
+        }
+        Ok(d)
     }
 
     fn from_probe(mut p: ProbeResult, path: &Path, verify: bool) -> Result<Self, String> {
         let t = p.format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or_else(|| format!("{}: no audio track", path.display()))?;
-        let (track, cp) = (t.id, t.codec_params.clone());
+        let (track, mut cp) = (t.id, t.codec_params.clone());
+        // an MP4 written in fragments says 0, or "unknown" as the highest number there is
+        cp.n_frames = cp.n_frames.filter(|&n| n > 0 && n < u64::from(u32::MAX) * 1000);
         let rate = cp.sample_rate.ok_or_else(|| format!("{}: no sample rate", path.display()))?;
         let is_aac = cp.codec == symphonia::core::codecs::CODEC_TYPE_AAC;
         let dec = if is_aac {
@@ -816,8 +839,8 @@ impl Decoder {
         track: u32,
         cp: &symphonia::core::codecs::CodecParameters,
         frames: Option<u64>,
-        tags: Tags,
-        gapless_lead: usize,
+        mut tags: Tags,
+        mut gapless_lead: usize,
         path: &Path,
     ) -> Result<Self, String> {
         let core_rate = cp.sample_rate.unwrap_or(44_100);
@@ -839,6 +862,12 @@ impl Decoder {
             }
         }
         let (block, ch, rate) = first.ok_or_else(|| format!("{}: no AAC audio", path.display()))?;
+        // without iTunes' own tag, the MP4's edit list has the encoder's delay and padding, in the container's units
+        if let (None, Some(delay), Some(tb)) = (tags.gapless_valid, cp.delay, cp.time_base) {
+            let units = |n: u64| n * tb.numer as u64 * rate as u64 / tb.denom as u64;
+            gapless_lead = units(delay.into()) as usize;
+            tags.gapless_valid = cp.n_frames.zip(cp.padding).map(|(n, pad)| units(n.saturating_sub(u64::from(delay) + u64::from(pad))));
+        }
         // the length is in the container's time units: as seconds, then at the rate it really plays
         let frames = match (tags.gapless_valid, cp.n_frames, cp.time_base) {
             (Some(v), ..) => Some(v),
@@ -942,13 +971,19 @@ impl Decoder {
     }
 
     fn next_unguarded(&mut self) -> Option<Vec<f32>> {
-        let Some(left) = self.cue_left else { return self.next_block() };
-        if left == 0 {
+        if self.cue_left == Some(0) {
             return None;
         }
         let mut v = self.next_block()?;
-        v.truncate((left as usize * 2).min(v.len()));
-        self.cue_left = Some(left - (v.len() / 2) as u64);
+        // a damaged file of floats can hold infinities and NaN, which would stay in every filter after this
+        for s in &mut v {
+            *s = if s.is_nan() { 0.0 } else { s.clamp(-16.0, 16.0) };
+        }
+        if let Some(left) = self.cue_left {
+            let ch = if self.native { self.native_channels().max(1) as usize } else { 2 };
+            v.truncate((left as usize).saturating_mul(ch).min(v.len()));
+            self.cue_left = Some(left - (v.len() / ch) as u64);
+        }
         Some(v)
     }
 
@@ -959,6 +994,7 @@ impl Decoder {
         if self.remaining_valid == Some(0) {
             return None;
         }
+        let mut damaged = 0;
         loop {
             let (x, ch): (&[f32], usize) = match &mut self.inner {
                 Inner::Sym { fmt, dec, track, buf, .. } => {
@@ -986,7 +1022,18 @@ impl Decoder {
                 }
                 Inner::Opus(st) => {
                     let OpusState { r, dec, trim, ch, block } = &mut **st;
-                    let pkt = r.read_packet().ok()??;
+                    let pkt = match r.read_packet() {
+                        Ok(p) => p?,
+                        // a damaged page: the ones after it are fine
+                        Err(_) if damaged < 50 => {
+                            damaged += 1;
+                            continue;
+                        }
+                        Err(_) => return None,
+                    };
+                    if skip_opus(&mut self.skip, &pkt, trim, *ch) {
+                        continue;
+                    }
                     let Ok(n) = dec.decode(&pkt.data, block) else { continue };
                     let k = &block[trim.keep_range(&pkt, n * *ch)];
                     (k, *ch)
@@ -994,6 +1041,9 @@ impl Decoder {
                 Inner::CafOpus(st) => {
                     let CafOpusState { r, dec, trim, ch, block } = &mut **st;
                     let pkt = r.read_packet().ok()??;
+                    if skip_opus(&mut self.skip, &pkt, trim, *ch) {
+                        continue;
+                    }
                     let Ok(n) = dec.decode(&pkt.data, MAX_PACKET_SAMPLES, block) else { continue };
                     let k = &block[trim.keep_range(&pkt, n * *ch)];
                     (k, *ch)

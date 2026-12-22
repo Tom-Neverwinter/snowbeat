@@ -185,11 +185,16 @@ pub fn try_open_custom(path: &Path) -> Option<Result<OpenedCustom, String>> {
 // 1. DSD -> PCM 32x Decimating Linear-Phase FIR Low-Pass Filter (DSD64 -> 88.2 kHz)
 // =============================================================================
 
-/// 64-tap symmetric Blackman-Harris windowed low-pass FIR (cutoff ~24 kHz at 2.8224 MHz), normalized to unity DC gain.
-fn dsd_fir_taps() -> [f32; 64] {
-    let mut taps = [0.0f32; 64];
-    let fc = 24_000.0f64 / 2_822_400.0f64;
-    let mid = 31.5f64;
+/// How many bytes (8 samples each) the filter spans. Short filters let the noise DSD has above 60 kHz through, and
+/// going down to 88.2 kHz folds it into what we hear.
+const DSD_SPAN: usize = 64;
+
+/// Symmetric Blackman-Harris windowed low-pass FIR (cutoff 44 kHz at 2.8224 MHz: flat to 20 kHz, nothing left from
+/// 68 kHz, where folding would reach what we hear), normalized to unity DC gain.
+fn dsd_fir_taps() -> [f32; DSD_SPAN * 8] {
+    let mut taps = [0.0f32; DSD_SPAN * 8];
+    let fc = 44_000.0f64 / 2_822_400.0f64;
+    let mid = (taps.len() - 1) as f64 / 2.0;
     let mut sum = 0.0f64;
     for (i, tap) in taps.iter_mut().enumerate() {
         let x = i as f64 - mid;
@@ -198,7 +203,7 @@ fn dsd_fir_taps() -> [f32; 64] {
         } else {
             (2.0 * std::f64::consts::PI * fc * x).sin() / x
         };
-        let w_arg = 2.0 * std::f64::consts::PI * (i as f64) / 63.0;
+        let w_arg = 2.0 * std::f64::consts::PI * (i as f64) / (2.0 * mid);
         let win = 0.35875 - 0.48829 * w_arg.cos() + 0.14128 * (2.0 * w_arg).cos() - 0.01168 * (3.0 * w_arg).cos();
         let v = sinc * win;
         *tap = v as f32;
@@ -211,10 +216,11 @@ fn dsd_fir_taps() -> [f32; 64] {
 }
 
 struct DsdDecimator {
-    taps: [f32; 64],
-    /// History of last 8 bytes (64 1-bit DSD samples) per channel, ordered oldest..newest.
-    hist_l: [u8; 8],
-    hist_r: [u8; 8],
+    /// For each byte of the history, what each value of it adds to the output: 8 taps in one look-up.
+    table: Vec<[f32; 256]>,
+    /// The last bytes per channel, oldest first.
+    hist_l: [u8; DSD_SPAN],
+    hist_r: [u8; DSD_SPAN],
     lsb_first: bool,
 }
 
@@ -222,39 +228,38 @@ impl DsdDecimator {
     fn new(lsb_first: bool) -> Self {
         let silence = if lsb_first { 0x69 } else { 0x96 };
         Self {
-            taps: dsd_fir_taps(),
-            hist_l: [silence; 8],
-            hist_r: [silence; 8],
+            table: dsd_fir_taps()
+                .chunks_exact(8)
+                .map(|t| {
+                    std::array::from_fn(|b| {
+                        let bits = if lsb_first { b as u8 } else { (b as u8).reverse_bits() };
+                        t.iter().enumerate().map(|(i, t)| if bits >> i & 1 != 0 { *t } else { -t }).sum()
+                    })
+                })
+                .collect(),
+            hist_l: [silence; DSD_SPAN],
+            hist_r: [silence; DSD_SPAN],
             lsb_first,
         }
     }
 
     fn reset(&mut self) {
         let silence = if self.lsb_first { 0x69 } else { 0x96 };
-        self.hist_l = [silence; 8];
-        self.hist_r = [silence; 8];
+        self.hist_l = [silence; DSD_SPAN];
+        self.hist_r = [silence; DSD_SPAN];
     }
 
     /// Consumes 4 DSD bytes (32 1-bit samples) per channel and emits 1 stereo PCM frame (decimation factor 32).
     fn step_32(&mut self, l4: [u8; 4], r4: [u8; 4]) -> [f32; 2] {
-        self.hist_l.copy_within(4..8, 0);
-        self.hist_l[4..8].copy_from_slice(&l4);
-        self.hist_r.copy_within(4..8, 0);
-        self.hist_r[4..8].copy_from_slice(&r4);
+        self.hist_l.copy_within(4.., 0);
+        self.hist_l[DSD_SPAN - 4..].copy_from_slice(&l4);
+        self.hist_r.copy_within(4.., 0);
+        self.hist_r[DSD_SPAN - 4..].copy_from_slice(&r4);
         [self.convolve(&self.hist_l), self.convolve(&self.hist_r)]
     }
 
-    fn convolve(&self, bytes: &[u8; 8]) -> f32 {
-        let mut acc = 0.0f32;
-        let mut t_idx = 0usize;
-        for &b in bytes {
-            let bits = if self.lsb_first { b } else { b.reverse_bits() };
-            for bit in 0..8 {
-                let s = if ((bits >> bit) & 1) != 0 { 1.0f32 } else { -1.0f32 };
-                acc += s * self.taps[t_idx];
-                t_idx += 1;
-            }
-        }
+    fn convolve(&self, bytes: &[u8; DSD_SPAN]) -> f32 {
+        let acc: f32 = bytes.iter().zip(&self.table).map(|(&b, t)| t[b as usize]).sum();
         // DSD modulation index is ~0.5 (-6 dBFS SACD reference); +3.5 dB brings loudness cleanly in line with PCM.
         (acc * 1.5).clamp(-1.0, 1.0)
     }
@@ -1029,6 +1034,25 @@ impl FormatDecoder for TtaDecoder {
         self.r.seek(SeekFrom::Start(off)).ok()?;
         let mut pkt = vec![0u8; sz as usize];
         self.r.read_exact(&mut pkt).ok()?;
+        let mut out = self.decode_packet(&pkt, samples_in_pkt).unwrap_or_else(|| {
+            crate::log("a damaged TTA packet plays as silence");
+            vec![0.0; samples_in_pkt * 2]
+        });
+        out.drain(..(std::mem::take(&mut self.skip) * 2).min(out.len()));
+        Some(out)
+    }
+
+    fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
+        let target_sample = ((ms * self.rate as u64) / 1000).min(self.total_frames);
+        self.skip = target_sample as usize % self.default_frame_len;
+        self.cur_frame = ((target_sample as usize) / self.default_frame_len).min(self.frame_offsets.len());
+        Ok(())
+    }
+}
+
+impl TtaDecoder {
+    /// One packet as stereo; None when it's damaged.
+    fn decode_packet(&self, pkt: &[u8], samples_in_pkt: usize) -> Option<Vec<f32>> {
 
         let mut br = LeBitReader::new(&pkt[..pkt.len() - 4]);
         let mut filters = vec![TtaFilter::new(self.bits); self.channels];
@@ -1098,16 +1122,7 @@ impl FormatDecoder for TtaDecoder {
             _ => 1.0 / 8_388_608.0f32,
         };
         let floats: Vec<f32> = raw_i32.into_iter().map(|s| (s as f32 * scale).clamp(-1.0, 1.0)).collect();
-        let mut out = crate::decode::downmix_to_stereo(&floats, self.channels);
-        out.drain(..(std::mem::take(&mut self.skip) * 2).min(out.len()));
-        Some(out)
-    }
-
-    fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
-        let target_sample = ((ms * self.rate as u64) / 1000).min(self.total_frames);
-        self.skip = target_sample as usize % self.default_frame_len;
-        self.cur_frame = ((target_sample as usize) / self.default_frame_len).min(self.frame_offsets.len());
-        Ok(())
+        Some(crate::decode::downmix_to_stereo(&floats, self.channels))
     }
 }
 
@@ -1119,12 +1134,11 @@ pub fn synchsafe_u32(b: &[u8]) -> u32 {
     ((b[0] as u32 & 0x7F) << 21) | ((b[1] as u32 & 0x7F) << 14) | ((b[2] as u32 & 0x7F) << 7) | (b[3] as u32 & 0x7F)
 }
 
-fn read_at(f: &mut File, offset: u64, max_len: usize) -> Result<Vec<u8>, std::io::Error> {
+pub(crate) fn read_at(f: &mut File, offset: u64, max_len: usize) -> Result<Vec<u8>, std::io::Error> {
     let saved = f.stream_position()?;
     f.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; max_len];
-    let n = f.read(&mut buf)?;
-    buf.truncate(n);
+    let mut buf = Vec::new();
+    f.by_ref().take(max_len as u64).read_to_end(&mut buf)?;
     let _ = f.seek(SeekFrom::Start(saved));
     Ok(buf)
 }
