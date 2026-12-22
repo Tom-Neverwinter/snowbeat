@@ -392,7 +392,9 @@ public class PlaybackService extends MediaBrowserService {
         boolean lastLiked = false;
         while (alive) {
             try {
-                final String raw = Native.waitStatus(seq);
+                // a change of song or state, or a like, ends the wait; only an open window needs to see more, quickly
+                boolean seen = MainActivity.inFront;
+                final String raw = Native.waitStatus(seq, seen ? 1000 : 10000);
                 if (raw == null || raw.isEmpty()) continue;
                 final String[] f = raw.split("\t", -1);
                 if (f.length < 10) continue;
@@ -409,7 +411,7 @@ public class PlaybackService extends MediaBrowserService {
                     }
                 }
                 // on a rate change, and every few seconds for the setting and the DAC coming and going
-                if (f.length > 15 && (!f[15].equals(lastRate) || ++bpTick % 5 == 0)) {
+                if (f.length > 15 && (!f[15].equals(lastRate) || !seen || ++bpTick % 5 == 0)) {
                     lastRate = f[15];
                     bitPerfect(Integer.parseInt(f[15]));
                 }
@@ -432,7 +434,13 @@ public class PlaybackService extends MediaBrowserService {
                 }
 
                 final String trackPath = f[5];
-                final Bitmap bmp = loadArtIfChanged(trackPath);
+                Bitmap art = null;
+                try {
+                    art = loadArtIfChanged(trackPath);
+                } catch (Throwable t) { // a cover too big for memory: the song shows without it
+                    Log.w(TAG, "cover: " + t);
+                }
+                final Bitmap bmp = art;
                 main.post(() -> {
                     if (!alive) return;
                     try {
@@ -459,7 +467,13 @@ public class PlaybackService extends MediaBrowserService {
         if (path.isEmpty()) return null;
         byte[] raw = Native.art(path);
         if (raw == null || raw.length == 0) return null;
-        Bitmap decoded = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+        // a 6000 x 6000 cover is 144 MB decoded: read it at a fraction of its size, still at least what we show
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(raw, 0, raw.length, o);
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = Integer.highestOneBit(Math.max(1, Math.max(o.outWidth, o.outHeight) / 384));
+        Bitmap decoded = BitmapFactory.decodeByteArray(raw, 0, raw.length, o);
         if (decoded == null) return null;
         int w = decoded.getWidth(), h = decoded.getHeight();
         int max = Math.max(w, h);
@@ -578,7 +592,10 @@ public class PlaybackService extends MediaBrowserService {
             return;
         }
         // the engine idle before anything has played: leave foreground alone so Android 17 does not mute pending start
-        if (state == PlaybackState.STATE_STOPPED && (was == PlaybackState.STATE_NONE || was == PlaybackState.STATE_STOPPED)) return;
+        if (state == PlaybackState.STATE_STOPPED && (was == PlaybackState.STATE_NONE || was == PlaybackState.STATE_STOPPED)) {
+            if (!f[9].isEmpty()) nothingPlays(); // it tried, and none of the songs would play
+            return;
+        }
         if (state == PlaybackState.STATE_PAUSED && (resumeOnGain || pausedAtZero) && foreground) {
             // a call or navigation prompt: keep the foreground service, or Android 17 silences the resume afterwards
             getSystemService(NotificationManager.class).notify(1, n);
@@ -742,6 +759,18 @@ public class PlaybackService extends MediaBrowserService {
         }, "search").start();
     }
 
+    /** A request to play came to nothing: undoes {@link #startAudio}, or the other app's music stays stopped and
+     *  "Starting" stays in the notifications. */
+    private void nothingPlays() {
+        if (state == PlaybackState.STATE_PLAYING || resumeOnGain || pausedAtZero) return; // or on hold during a call
+        if (foreground) {
+            stopForeground(state == PlaybackState.STATE_PAUSED ? STOP_FOREGROUND_DETACH : STOP_FOREGROUND_REMOVE);
+            foreground = false;
+        }
+        if (hasFocus) audio.abandonAudioFocusRequest(focus);
+        hasFocus = false;
+    }
+
     /** Android Auto and Gemini read this message out; the old state comes back after a few seconds. */
     private void showNotFound(String asked) {
         String what = asked == null || asked.trim().isEmpty() ? "that" : "\u201c" + asked.trim() + "\u201d";
@@ -751,10 +780,7 @@ public class PlaybackService extends MediaBrowserService {
             .setState(PlaybackState.STATE_ERROR, lastPos, 0f)
             .setErrorMessage("Couldn't find " + what + " in your music")
             .build());
-        if (state != PlaybackState.STATE_PLAYING && foreground) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            foreground = false;
-        }
+        nothingPlays();
         main.postDelayed(() -> {
             if (!showingError) return;
             showingError = false;
@@ -768,6 +794,7 @@ public class PlaybackService extends MediaBrowserService {
         new Thread(() -> {
             if (!Native.playItem(nodeId)) {
                 Log.w(TAG, "nothing playable for " + nodeId);
+                main.post(this::nothingPlays);
             }
         }, "queue").start();
     }
@@ -779,12 +806,7 @@ public class PlaybackService extends MediaBrowserService {
             android.view.KeyEvent k = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, android.view.KeyEvent.class);
             ensureForeground(); // started with startForegroundService: must promote even if the key isn't Play
             if (k != null) session.getController().dispatchMediaButtonEvent(k);
-            main.postDelayed(() -> {
-                if (state != PlaybackState.STATE_PLAYING && foreground) {
-                    stopForeground(STOP_FOREGROUND_REMOVE);
-                    foreground = false;
-                }
-            }, 3000);
+            main.postDelayed(this::nothingPlays, 3000);
         } else if (PLAY_ITEM.equals(action)) {
             String item = intent.getStringExtra("id");
             if (RESUME.equals(item) || item == null) callback.onPlay();

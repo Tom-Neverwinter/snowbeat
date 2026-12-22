@@ -42,7 +42,7 @@ public class MainActivity extends NativeActivity {
 
     private static final int REQ_DELETE = 41;
     /** How many files the open delete dialog covers. */
-    private int pendingDeleteCount;
+    private static int pendingDeleteCount;
 
     /**
      * Called from Rust (any thread): deletes music files through the system's own confirmation dialog, which an app
@@ -100,47 +100,51 @@ public class MainActivity extends NativeActivity {
                 return;
             }
             pendingUpdate = null;
-            android.content.pm.PackageInstaller pi = getPackageManager().getPackageInstaller();
-            android.content.pm.PackageInstaller.SessionParams params =
-                    new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            params.setAppPackageName(getPackageName());
-            File apk = new File(path);
-            try {
-                int id = pi.createSession(params);
-                try (android.content.pm.PackageInstaller.Session session = pi.openSession(id)) {
-                    try (InputStream in = new FileInputStream(apk); OutputStream out = session.openWrite("base.apk", 0, apk.length())) {
-                        byte[] buf = new byte[1 << 16];
-                        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-                        session.fsync(out);
-                    }
-                    // the installer's answer comes back as a broadcast to this app only (not a second activity: #229)
-                    String action = getPackageName() + ".UPDATE_STATUS";
-                    registerReceiver(new android.content.BroadcastReceiver() {
-                        @Override
-                        public void onReceive(android.content.Context c, Intent i) {
-                            int status = i.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999);
-                            if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                                Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
-                                if (confirm != null) startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                                return;
-                            }
-                            try { unregisterReceiver(this); } catch (IllegalArgumentException ignored) { }
-                            if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS) {
-                                String why = i.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
-                                Native.notice(status == android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED
-                                        ? "Update cancelled" : "Update failed" + (why == null ? "" : ": " + why));
-                            }
-                        }
-                    }, new android.content.IntentFilter(action), RECEIVER_NOT_EXPORTED);
-                    android.app.PendingIntent done = android.app.PendingIntent.getBroadcast(this, id,
-                            new Intent(action).setPackage(getPackageName()),
-                            android.app.PendingIntent.FLAG_MUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
-                    session.commit(done.getIntentSender());
-                }
-            } catch (Exception e) {
-                Native.notice("Update failed: " + e.getMessage());
-            }
+            new Thread(() -> commitUpdate(path), "install-update").start(); // it copies the whole APK
         });
+    }
+
+    private void commitUpdate(String path) {
+        android.content.pm.PackageInstaller pi = getPackageManager().getPackageInstaller();
+        android.content.pm.PackageInstaller.SessionParams params =
+                new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(getPackageName());
+        File apk = new File(path);
+        try {
+            int id = pi.createSession(params);
+            try (android.content.pm.PackageInstaller.Session session = pi.openSession(id)) {
+                try (InputStream in = new FileInputStream(apk); OutputStream out = session.openWrite("base.apk", 0, apk.length())) {
+                    byte[] buf = new byte[1 << 16];
+                    for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                    session.fsync(out);
+                }
+                // the installer's answer comes back as a broadcast to this app only (not a second activity: #229)
+                String action = getPackageName() + ".UPDATE_STATUS";
+                registerReceiver(new android.content.BroadcastReceiver() {
+                    @Override
+                    public void onReceive(android.content.Context c, Intent i) {
+                        int status = i.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999);
+                        if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
+                            if (confirm != null) startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                            return;
+                        }
+                        try { unregisterReceiver(this); } catch (IllegalArgumentException ignored) { }
+                        if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+                            String why = i.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+                            Native.notice(status == android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED
+                                    ? "Update cancelled" : "Update failed" + (why == null ? "" : ": " + why));
+                        }
+                    }
+                }, new android.content.IntentFilter(action), RECEIVER_NOT_EXPORTED);
+                android.app.PendingIntent done = android.app.PendingIntent.getBroadcast(this, id,
+                        new Intent(action).setPackage(getPackageName()),
+                        android.app.PendingIntent.FLAG_MUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+                session.commit(done.getIntentSender());
+            }
+        } catch (Exception e) {
+            Native.notice("Update failed: " + e.getMessage());
+        }
     }
 
     /** Shown over the lock screen: "Show over the lock screen" or "Pop up over the lock screen". */
@@ -275,7 +279,8 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    private android.net.wifi.WifiManager.MulticastLock multicast;
+    /** Static, like the share it is for: both outlive the window. */
+    private static android.net.wifi.WifiManager.MulticastLock multicast;
     private static final int LAN_PERMISSION = 7;
 
     /** "1": hold a multicast lock so DLNA searches reach the network share; "0": let go. */
@@ -367,28 +372,32 @@ public class MainActivity extends NativeActivity {
     }
 
     public void requestDelete(String joined) {
-        runOnUiThread(() -> {
+        new Thread(() -> { // a look-up for each song
             ArrayList<Uri> uris = new ArrayList<>();
             for (String p : joined.split("\n")) {
                 Uri u = mediaUri(p);
                 if (u != null) uris.add(u);
             }
-            if (uris.isEmpty()) {
-                Native.filesDeleted(0);
-                return;
-            }
-            try {
-                pendingDeleteCount = uris.size();
-                startIntentSenderForResult(MediaStore.createDeleteRequest(getContentResolver(), uris).getIntentSender(),
-                        REQ_DELETE, null, 0, 0, 0);
-            } catch (Exception e) {
-                Native.filesDeleted(0);
-            }
-        });
+            runOnUiThread(() -> askToDelete(uris));
+        }, "delete-lookup").start();
+    }
+
+    private void askToDelete(ArrayList<Uri> uris) {
+        if (uris.isEmpty()) {
+            Native.filesDeleted(0);
+            return;
+        }
+        try {
+            pendingDeleteCount = uris.size();
+            startIntentSenderForResult(MediaStore.createDeleteRequest(getContentResolver(), uris).getIntentSender(),
+                    REQ_DELETE, null, 0, 0, 0);
+        } catch (Exception e) {
+            Native.filesDeleted(0);
+        }
     }
 
     private static final int REQ_BACKUP = 42, REQ_RESTORE = 43, REQ_LASTFM = 44, REQ_COVER = 45, REQ_WRITE = 46, REQ_TEXT = 47, REQ_SF = 48, REQ_PLUGIN = 49;
-    private String pendingTextKind;
+    private static String pendingTextKind;
 
     /** Called from Rust: the system file picker for a SoundFont (.sf2), copied into the app (it can't read other files). */
     public void pickSoundFont(String unused) {
@@ -409,39 +418,50 @@ public class MainActivity extends NativeActivity {
             startActivityForResult(i, REQ_TEXT);
         });
     }
-    /** Files waiting for write permission: their MediaStore uri and the staged new contents. */
-    private final ArrayList<Uri> pendingWriteUris = new ArrayList<>();
-    private final ArrayList<String> pendingWriteFiles = new ArrayList<>();
-    private final ArrayList<String> pendingWriteSongs = new ArrayList<>();
+    /** Files waiting for write permission: their MediaStore uri and the staged new contents. Static, as this window may
+     *  be replaced by another while Android's question is open, and the answer goes to that one. */
+    private static final ArrayList<Uri> pendingWriteUris = new ArrayList<>();
+    private static final ArrayList<String> pendingWriteFiles = new ArrayList<>();
+    private static final ArrayList<String> pendingWriteSongs = new ArrayList<>();
+    /** Android's question about them is open. */
+    private static boolean writeAsked;
 
     /** "path\tstaged\n…": asks to change these files (one system dialog), then copies the staged contents in. */
     public void writeFiles(String joined) {
-        runOnUiThread(() -> {
-            pendingWriteUris.clear();
-            pendingWriteFiles.clear();
-            pendingWriteSongs.clear();
-            for (String line : joined.split("\n")) {
-                String[] f = line.split("\t", 2);
-                Uri u = f.length == 2 ? mediaUri(f[0]) : null;
-                if (u != null) {
-                    pendingWriteUris.add(u);
-                    pendingWriteFiles.add(f[1]);
-                    pendingWriteSongs.add(f[0]);
-                }
+        // Rust calls from a thread of its own, so these look-ups (one a song) don't hold up the window
+        ArrayList<Uri> uris = new ArrayList<>();
+        ArrayList<String> files = new ArrayList<>(), songs = new ArrayList<>();
+        for (String line : joined.split("\n")) {
+            String[] f = line.split("\t", 2);
+            Uri u = f.length == 2 ? mediaUri(f[0]) : null;
+            if (u != null) {
+                uris.add(u);
+                files.add(f[1]);
+                songs.add(f[0]);
             }
-            if (pendingWriteUris.isEmpty()) {
+        }
+        runOnUiThread(() -> {
+            if (uris.isEmpty() || isFinishing() || isDestroyed()) {
                 Native.filesWritten(0);
                 return;
             }
+            pendingWriteUris.clear();
+            pendingWriteFiles.clear();
+            pendingWriteSongs.clear();
+            pendingWriteUris.addAll(uris);
+            pendingWriteFiles.addAll(files);
+            pendingWriteSongs.addAll(songs);
             try {
+                writeAsked = true;
                 startIntentSenderForResult(MediaStore.createWriteRequest(getContentResolver(), pendingWriteUris).getIntentSender(),
                         REQ_WRITE, null, 0, 0, 0);
             } catch (Exception e) {
+                writeAsked = false;
                 Native.filesWritten(0);
             }
         });
     }
-    private String pendingCoverFolder;
+    private static String pendingCoverFolder;
 
     /** Android's photo picker (no permission needed); the chosen image becomes the folder's cover. */
     public void pickCover(String folder) {
@@ -584,6 +604,7 @@ public class MainActivity extends NativeActivity {
             return;
         }
         if (req == REQ_WRITE) {
+            writeAsked = false;
             ArrayList<Uri> uris = new ArrayList<>(pendingWriteUris);
             ArrayList<String> files = new ArrayList<>(pendingWriteFiles);
             ArrayList<String> songs = new ArrayList<>(pendingWriteSongs);
@@ -687,7 +708,9 @@ public class MainActivity extends NativeActivity {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> {
             if (!Native.back()) moveTaskToBack(true);
         });
-        pendingSearch = getIntent();
+        // opened again from Recents, Android hands back what the task was first started with, played long ago
+        boolean again = b != null || (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        pendingSearch = again ? null : getIntent();
 
         for (String p : PERMS) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
@@ -773,11 +796,23 @@ public class MainActivity extends NativeActivity {
         return super.dispatchKeyEvent(e);
     }
 
-    /** Android 18's soft memory limits: once hidden, give back the cover textures and thumbnails. */
+    /** Hidden: gives back the covers and thumbnails, for all the time the music plays on behind other apps. Before
+     *  super, which hands the stop to the native window: that draws one last frame, and drawing is what frees them. */
     @Override
-    public void onTrimMemory(int level) {
-        super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_UI_HIDDEN) Native.trimMemory();
+    protected void onStop() {
+        Native.trimMemory();
+        super.onStop();
+        new Thread(Native::purge, "purge").start();
+    }
+
+    /** Swiped away with Android's question about writing tags still open: no answer comes any more. */
+    @Override
+    protected void onDestroy() {
+        if (isFinishing() && writeAsked) {
+            writeAsked = false;
+            Native.filesWritten(0);
+        }
+        super.onDestroy();
     }
 
     @Override

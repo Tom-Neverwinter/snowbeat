@@ -26,8 +26,7 @@ public class PlayerWidget extends AppWidgetProvider {
         title = t == null || t.isEmpty() ? "Snowbeat" : t;
         artist = a == null ? "" : a;
         playing = isPlaying;
-        // a RemoteViews bitmap goes over binder: keep it small
-        art = cover == null ? null : Bitmap.createScaledBitmap(cover, 192, 192 * cover.getHeight() / Math.max(1, cover.getWidth()), true);
+        art = cover;
         AppWidgetManager m = AppWidgetManager.getInstance(c);
         int[] ids = m.getAppWidgetIds(new ComponentName(c, PlayerWidget.class));
         if (ids.length > 0) m.updateAppWidget(ids, views(c));
@@ -35,6 +34,8 @@ public class PlayerWidget extends AppWidgetProvider {
 
     /** One layout per size: 4×1 row, 4×2 with a big cover, 2×2 square; the launcher picks by the widget's size. */
     private static RemoteViews views(Context c) {
+        // a RemoteViews bitmap goes over binder: keep it small
+        if (art != null && art.getWidth() > 192) art = Bitmap.createScaledBitmap(art, 192, Math.max(1, 192 * art.getHeight() / art.getWidth()), true);
         java.util.Map<android.util.SizeF, RemoteViews> m = new java.util.HashMap<>();
         m.put(new android.util.SizeF(110, 110), layout(c, R.layout.widget_small));
         m.put(new android.util.SizeF(250, 40), layout(c, R.layout.widget));

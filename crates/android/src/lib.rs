@@ -197,12 +197,12 @@ mod jni_glue {
         core().engine.send(c);
     }
 
-    /// `String waitStatus(long seq)`: blocks up to a second for a change past `seq`, flushes completed/skipped outcomes,
+    /// `String waitStatus(long seq, long ms)`: blocks up to `ms` for a change past `seq`, flushes completed/skipped outcomes,
     /// and returns tab-separated: `seq state index posMs durMs path title artist album error liked uiPlay`.
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_app_carplayer_Native_waitStatus<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, seq: jlong) -> JObject<'a> {
+    pub extern "system" fn Java_app_carplayer_Native_waitStatus<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, seq: jlong, ms: jlong) -> JObject<'a> {
         let c = core();
-        let s = c.engine.wait(seq as u64, Duration::from_secs(1));
+        let s = c.engine.wait(seq as u64, Duration::from_millis(ms.max(100) as u64));
         c.flush_outcomes();
         let st = match s.state {
             State::Stopped => 0,
@@ -482,6 +482,17 @@ mod jni_glue {
         core().trim_memory()
     }
 
+    /// `void purge()`: hands memory that was freed, but kept by the allocator for later, back to Android.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_carplayer_Native_purge<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>) {
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_PURGE_ALL: std::ffi::c_int = -104;
+        // SAFETY: bionic's own call, from any thread; an Android that doesn't know the option returns 0
+        unsafe { mallopt(M_PURGE_ALL, 0) };
+    }
+
     /// `boolean back()`: Android Back; true if the UI steps back, false if the activity should go to the background.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_carplayer_Native_back<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>) -> jboolean {
@@ -524,9 +535,7 @@ mod jni_glue {
             }
         }));
         ctx.set_platform_hook(Arc::new(move |method, arg| {
-            if let Err(e) = call(method, arg) {
-                log(&format!("{method} failed: {e}"));
-            }
+            call(method, arg).inspect_err(|e| log(&format!("{method} failed: {e}"))).is_ok()
         }));
         ctx.set_file_hook(Arc::new(move |mode: &str| {
             if let Err(e) = call("pickBackupFile", mode.to_string()) {
@@ -535,6 +544,7 @@ mod jni_glue {
         }));
         log("starting egui NativeActivity UI");
         ctx.finish_tag_writes();
+        ctx.hold_share_lock();
         // Each Activity runs its own UI loop and the process (and playback) outlives them; a new Activity starts
         // before Android destroys the old one (#229). The old loop ends on Android's onDestroy (vendor/winit), and
         // eframe's exit then panics looking for the window that is already gone: caught, so this thread returns and
@@ -554,7 +564,7 @@ mod jni_glue {
         if ACTIVITIES.load(std::sync::atomic::Ordering::SeqCst) == this {
             ctx.set_screen_on_hook(Arc::new(|_| {}));
             ctx.set_delete_hook(Arc::new(|_| {}));
-            ctx.set_platform_hook(Arc::new(|_, _| {}));
+            ctx.set_platform_hook(Arc::new(|_, _| false));
             ctx.set_file_hook(Arc::new(|_| {}));
         }
         log("UI closed with its Activity");

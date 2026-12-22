@@ -10,6 +10,10 @@ public class MediaButtonReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context c, Intent i) {
         if (!Intent.ACTION_MEDIA_BUTTON.equals(i.getAction())) return;
-        c.startForegroundService(new Intent(c, PlaybackService.class).setAction(PlaybackService.MEDIA_BUTTON).putExtras(i));
+        try {
+            c.startForegroundService(new Intent(c, PlaybackService.class).setAction(PlaybackService.MEDIA_BUTTON).putExtras(i));
+        } catch (IllegalStateException e) { // another app sent it, not a real key: Android refuses the start
+            android.util.Log.w("Snowbeat", "media button refused: " + e.getMessage());
+        }
     }
 }

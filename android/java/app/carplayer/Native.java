@@ -18,9 +18,10 @@ final class Native {
     static native boolean playItem(String id);
     /** One of the constants above; {@code arg} is the SEEK position in ms. */
     static native void cmd(int c, long arg);
-    /** Blocks up to a second for a change past {@code seq}. Tab-separated:
+    /** Blocks up to {@code ms} for a change past {@code seq}. Tab-separated:
      *  seq state(0 stopped, 1 playing, 2 paused) index posMs durMs path title artist album error liked(1|0) uiPlay(1|0). */
-    static native String waitStatus(long seq);
+    static native String waitStatus(long seq, long ms);
+    static native void purge();
     /** +1 likes the playing track (Car Keepers); -1 dislikes it (cooldown / Review list) and skips. */
     /** Returns what was done, in words ("Liked", "Resting for a month"), for the spoken confirmation. */
     static native String rate(int v);

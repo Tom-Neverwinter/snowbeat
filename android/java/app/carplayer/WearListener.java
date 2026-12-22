@@ -35,7 +35,9 @@ public class WearListener extends WearableListenerService {
         return com.google.android.gms.tasks.Tasks.forResult(ASK.equals(path) ? now() : new byte[0]);
     }
 
+    /** Empty when nothing has played since the app started: the tile then keeps the last song it showed. */
     private static byte[] now() {
+        if (title.isEmpty()) return new byte[0];
         return ((playing ? "1" : "0") + "\n" + title + "\n" + artist).getBytes(StandardCharsets.UTF_8);
     }
 
@@ -51,6 +53,7 @@ public class WearListener extends WearableListenerService {
     private static void send(Context c) {
         try {
             byte[] b = now();
+            if (b.length == 0) return;
             Wearable.getNodeClient(c).getConnectedNodes()
                 .addOnSuccessListener(nodes -> {
                     for (com.google.android.gms.wearable.Node n : nodes) Wearable.getMessageClient(c).sendMessage(n.getId(), NOW, b)

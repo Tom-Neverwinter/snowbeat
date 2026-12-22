@@ -287,8 +287,15 @@ impl<T: 'static> EventLoop<T> {
                     self.running = false;
                 },
                 MainEvent::Stop => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: forward onStop notification to application");
+                    // Snowbeat patch: one last frame while the surface is still there. Nothing is drawn from here until
+                    // the window is back, and drawing is what frees the textures the app let go of.
+                    if self.android_app.native_window().is_some() {
+                        let event = event::Event::WindowEvent {
+                            window_id: window::WindowId(WindowId),
+                            event: event::WindowEvent::RedrawRequested,
+                        };
+                        callback(event, self.window_target());
+                    }
                 },
                 MainEvent::Destroy => {
                     // Snowbeat patch: end the loop, so android_main returns and the Activity's onDestroy (which waits

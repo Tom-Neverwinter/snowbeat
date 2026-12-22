@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// A tag-write batch is running or waiting for Android's permission (see `CoreContext::write_tags`).
 static TAG_WRITE_BUSY: AtomicBool = AtomicBool::new(false);
+/// Songs that didn't fit in this batch of tag writes (see `STAGE_MOST`): they go next, once it's done.
+static TAG_WRITE_REST: Mutex<Vec<(PathBuf, player_core::tagwrite::TagEdit)>> = Mutex::new(Vec::new());
+/// How much one batch may stage, in bytes and in files: every song staged is a whole second copy on the phone.
+const STAGE_MOST: (usize, usize) = (500 << 20, 500);
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,7 +87,7 @@ pub struct CoreContext {
     /// Opens the platform's file picker to save ("backup") or load ("restore") a library backup.
     file_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Calls a method of the platform's activity by name with one string (Android: share, output switcher).
-    platform_hook: Mutex<Option<Arc<dyn Fn(&'static str, String) + Send + Sync>>>,
+    platform_hook: Mutex<Option<Arc<dyn Fn(&'static str, String) -> bool + Send + Sync>>>,
     /// The platform's dark mode: -1 unknown, 0 light, 1 dark.
     system_night: std::sync::atomic::AtomicI8,
     /// The last 👍/👎 and the song's rating before it, for undo.
@@ -280,15 +284,18 @@ impl CoreContext {
         ctx
     }
 
-    /// Saves the queue, track and position whenever they change and every 10 s while playing, from the core rather
+    /// Saves the queue, track and position whenever they change and every 30 s while playing, from the core rather
     /// than the UI, so a session played only through Android Auto or the notification resumes too.
     fn save_session_loop(&self) {
+        const SAVE_EVERY: Duration = Duration::from_secs(30);
         let queue_file = self.queue_file();
         let (mut seq, mut queue_seq, mut path, mut state) = (0, u64::MAX, String::new(), State::Stopped);
         let mut queue_ended = self.engine.status().queue_ended;
         let mut saved_at = Instant::now();
+        // kept open: SQLite tidies up the whole journal each time the last connection closes
+        let mut kept: Option<Library> = None;
         loop {
-            let st = self.engine.wait(seq, Duration::from_secs(10));
+            let st = self.engine.wait(seq, SAVE_EVERY);
             seq = st.seq;
             if st.queue_ended != queue_ended {
                 queue_ended = st.queue_ended;
@@ -306,7 +313,7 @@ impl CoreContext {
                     _ => {}
                 }
             }
-            let due = st.path != path || st.state != state || (st.state == State::Playing && saved_at.elapsed() >= Duration::from_secs(10));
+            let due = st.path != path || st.state != state || (st.state == State::Playing && saved_at.elapsed() >= SAVE_EVERY);
             if st.state != state {
                 self.repaint(); // e.g. keep-screen-on "while playing" follows a pause from the notification
             }
@@ -316,12 +323,15 @@ impl CoreContext {
             let new_track = st.path != path;
             let state_changed = st.state != state;
             (path, state, saved_at) = (st.path.clone(), st.state, Instant::now());
-            let Ok(lib) = self.open_lib() else { continue };
+            if kept.is_none() {
+                kept = self.open_lib().ok();
+            }
+            let Some(lib) = &kept else { continue };
             if new_track || state_changed {
-                self.ha_sync(&lib, &st, new_track);
+                self.ha_sync(lib, &st, new_track);
             }
             if new_track && !self.car_profile_active.load(Ordering::Relaxed) {
-                self.apply_eq_for(&lib, &st.path);
+                self.apply_eq_for(lib, &st.path);
             }
             // saved start and end markers: begin past the intro, hand the outro point to the engine
             if new_track {
@@ -334,7 +344,7 @@ impl CoreContext {
                 }
             }
             // per-track resume for long tracks: pick up where it was left, forget it once (nearly) finished.
-            // shortcut: saved every 10 s while playing, so a skip away loses up to 10 s; save on skip if that matters
+            // shortcut: saved every 30 s while playing, so a skip away loses up to 30 s; save on skip if that matters
             const LONG_MS: u64 = 20 * 60_000;
             if st.dur_ms >= LONG_MS && lib.get_setting("resume_long").as_deref() != Some("0") {
                 if new_track {
@@ -356,8 +366,7 @@ impl CoreContext {
                     queue_seq = st.queue_seq;
                 }
             }
-            let _ = lib.set_setting("last_track_path", &st.path);
-            let _ = lib.set_setting("last_pos_ms", &st.pos_ms.to_string());
+            let _ = lib.set_settings(&[("last_track_path", &st.path), ("last_pos_ms", &st.pos_ms.to_string())]);
         }
     }
 
@@ -507,14 +516,14 @@ impl CoreContext {
         });
     }
 
-    pub fn set_platform_hook(&self, hook: Arc<dyn Fn(&'static str, String) + Send + Sync>) {
+    pub fn set_platform_hook(&self, hook: Arc<dyn Fn(&'static str, String) -> bool + Send + Sync>) {
         *self.platform_hook.lock().unwrap() = Some(hook);
     }
 
-    /// Runs `method` on the platform's activity; false when there is no platform (desktop).
+    /// Runs `method` on the platform's activity; false when there is none (desktop, or its window is gone) or the call failed.
     pub fn platform_call(&self, method: &'static str, arg: String) -> bool {
         let h = self.platform_hook.lock().unwrap().clone();
-        h.map(|h| h(method, arg)).is_some()
+        h.is_some_and(|h| h(method, arg))
     }
 
     /// A cover picked by hand for every song in `folder` (`None` = back to their own); the UI reloads its cover.
@@ -731,8 +740,10 @@ impl CoreContext {
         let spawned = std::thread::Builder::new().name("tag-write".into()).spawn(move || {
             let stage = me.db_path.with_file_name("tagwrite");
             let batch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-            let (mut direct, mut staged, mut failed) = (0, Vec::new(), Vec::new());
-            for (path, edit) in jobs {
+            let (mut direct, mut staged, mut staged_bytes, mut failed) = (0, Vec::new(), 0, Vec::new());
+            let mut jobs = jobs.into_iter();
+            while staged_bytes < STAGE_MOST.0 && staged.len() < STAGE_MOST.1 {
+                let Some((path, edit)) = jobs.next() else { break };
                 let bytes = match player_core::tagwrite::rewrite(&path, &edit) {
                     Ok(b) => b,
                     Err(e) => {
@@ -753,10 +764,14 @@ impl CoreContext {
                 // a name of its own: an earlier batch's unfinished copies may still be here (see `unfinished_tag_writes`)
                 let tmp = stage.join(format!("{batch}-{}.bin", staged.len()));
                 match std::fs::write(&tmp, &bytes).and_then(|()| std::fs::write(tmp.with_extension("path"), path.to_string_lossy().as_bytes())) {
-                    Ok(()) => staged.push(format!("{}\t{}", path.display(), tmp.display())),
+                    Ok(()) => {
+                        staged_bytes += bytes.len();
+                        staged.push(format!("{}\t{}", path.display(), tmp.display()));
+                    }
                     Err(e) => failed.push(e.to_string()),
                 }
             }
+            *TAG_WRITE_REST.lock().unwrap() = jobs.collect();
             if !failed.is_empty() {
                 me.notify(format!("Couldn't write tags: {}", failed.join("; ")));
             }
@@ -845,7 +860,11 @@ impl CoreContext {
             1 => "Saved the tags".to_string(),
             n => format!("Saved tags in {n} files"),
         });
-        if n > 0 {
+        // refused: the rest isn't asked for either
+        let rest = std::mem::take(&mut *TAG_WRITE_REST.lock().unwrap());
+        if n > 0 && !rest.is_empty() {
+            self.write_tags(rest);
+        } else if n > 0 {
             self.trigger_scan();
         }
     }
@@ -919,8 +938,16 @@ impl CoreContext {
         };
     }
 
+    /// A running share needs the platform's multicast lock; a new window takes it when the share began without one.
+    pub fn hold_share_lock(&self) {
+        if self.share.lock().unwrap().is_some() {
+            self.platform_call("multicastLock", "1".into());
+        }
+    }
+
     pub fn bump_rev(&self) {
         self.db_rev.fetch_add(1, Ordering::Relaxed);
+        self.engine.nudge(); // the notification shows likes
     }
 
     pub fn trigger_scan(self: &Arc<Self>) {
@@ -1942,8 +1969,12 @@ pub struct PlayerApp {
 
 impl PlayerApp {
     pub fn new(core: Arc<CoreContext>) -> Self {
-        // Zero-SQL startup: reuse the single batched settings map already read by CoreContext::new!
-        let cfg = core.initial_settings.lock().unwrap().clone();
+        // the first window uses the settings CoreContext::new just read; the process outlives its windows, and for a
+        // later one they may have changed since
+        let mut cfg = std::mem::take(&mut *core.initial_settings.lock().unwrap());
+        if cfg.is_empty() {
+            cfg = core.open_lib().map(|l| l.all_settings()).unwrap_or_default();
+        }
         player_core::decode::FOLDER_ART_FIRST.store(cfg.get("art_folder_first").is_some_and(|v| v == "1"), Ordering::Relaxed);
         theme::ACCENT.store(cfg.get("accent").and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0), Ordering::Relaxed);
         theme::set_skin(cfg.get("skin").map_or("", String::as_str));
@@ -8264,7 +8295,8 @@ impl PlayerApp {
         }
         let idle = (now - self.last_input) as f32;
 
-        self.core.ui_ctx.lock().unwrap().get_or_insert_with(|| ctx.clone());
+        // every frame: a later window has a context of its own
+        *self.core.ui_ctx.lock().unwrap() = Some(ctx.clone());
         if self.core.trim_pending.swap(false, Ordering::Relaxed) {
             self.thumbs.clear();
             self.art = None;
