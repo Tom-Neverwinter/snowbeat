@@ -509,7 +509,6 @@ impl Dsp {
         for block in o.chunks_mut(BLOCK) {
             block.iter_mut().for_each(|x| *x *= pre);
             run_filters(&mut self.param_filters, block);
-            block.iter_mut().for_each(|x| *x = x.clamp(-1.0, 1.0));
         }
     }
 
@@ -569,7 +568,8 @@ impl Dsp {
         }
     }
 
-    /// Equalizer and limiter, then the stereo mode, on interleaved stereo in place.
+    /// Equalizer, effects and the stereo mode, then the limiter, on interleaved stereo in place. Only the limiter
+    /// brings samples back under full scale: a stage that cut them off itself would distort.
     pub fn process(&mut self, o: &mut [f32]) {
         self.process_param(o);
         self.process_eq(o);
@@ -631,8 +631,8 @@ impl Dsp {
             // 3:1 takes off two thirds of the dB over the threshold: a cube root squared, far cheaper than log and power
             let c = (THRESHOLD / self.comp_env.max(THRESHOLD)).cbrt();
             let g = MAKEUP * c * c;
-            fr[0] = (fr[0] * g).clamp(-1.0, 1.0);
-            fr[1] = (fr[1] * g).clamp(-1.0, 1.0);
+            fr[0] *= g;
+            fr[1] *= g;
         }
     }
 
@@ -1229,7 +1229,7 @@ impl Reverb {
                     *i = (*i + 1) % buf.len();
                     out = b - out;
                 }
-                fr[ch] = (fr[ch] + out * self.wet * 3.0).clamp(-1.0, 1.0);
+                fr[ch] += out * self.wet * 3.0;
             }
         }
     }

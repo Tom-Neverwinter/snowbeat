@@ -352,8 +352,15 @@ pub fn detect_holiday(genre: &str, folder: &str, title: &str, album: &str) -> bo
 impl Library {
     /// Writes a consistent copy of the whole library (settings, stats, playlists index, bookmarks, markers) to `out`.
     pub fn backup_to(&self, out: &Path) -> Result<(), String> {
-        let _ = std::fs::remove_file(out);
-        self.db.execute("VACUUM INTO ?1", [out.to_string_lossy()]).map(|_| ()).map_err(|e| e.to_string())
+        // the backup already there goes only once the new one is complete
+        let part = PathBuf::from(format!("{}.part", out.display()));
+        let _ = std::fs::remove_file(&part);
+        let res = self.db.execute("VACUUM INTO ?1", [part.to_string_lossy()]).map_err(|e| e.to_string());
+        let res = res.and_then(|_| std::fs::rename(&part, out).map_err(|e| e.to_string()));
+        if res.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        res
     }
 
     /// Checks that `path` is a Snowbeat library (a backup to restore), without changing it.
@@ -822,7 +829,7 @@ impl Library {
             })
             .collect();
         let mut songs = rows.into_iter();
-        let mut lines: Vec<crate::playlist::M3uLine> = crate::playlist::playlist_entries(pl, &self.by_filename()?)
+        let mut lines: Vec<crate::playlist::M3uLine> = crate::playlist::playlist_entries(pl, &self.by_filename()?)?
             .into_iter()
             .filter_map(|(raw, p)| if p.is_some() { songs.next() } else { Some(crate::playlist::M3uLine::Raw(raw)) })
             .collect();
@@ -2645,7 +2652,7 @@ impl Library {
                 by_path.insert(row.0, (row.1, row.2));
             }
         }
-        let resolved = crate::playlist::parse_playlist(playlist_path, &by_fname);
+        let resolved = crate::playlist::parse_playlist(playlist_path, &by_fname)?;
         let mut out = Vec::with_capacity(resolved.len());
         for p in resolved {
             let ps = p.to_string_lossy().into_owned();

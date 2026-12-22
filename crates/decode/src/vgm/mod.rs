@@ -75,6 +75,8 @@ struct Player {
     data: std::sync::Arc<Vec<u8>>,
     pos: usize,
     loop_at: Option<usize>,
+    /// There was a wait since the loop point.
+    waited: bool,
     wait: u64,
     psg: Option<Psg>,
     psg_step: f64,
@@ -103,6 +105,7 @@ impl Player {
             psg_frac: 0.0,
             dc: [(0.0, 0.0); 2],
             ended: false,
+            waited: false,
             warned: Vec::new(),
             data: f,
         }
@@ -151,8 +154,10 @@ impl Player {
                     1
                 }
                 // a loop point past here (a cut-off file reads as 0x66 forever) would spin without end
-                0x66 => match self.loop_at.filter(|&l| l < self.pos) {
+                // and so would a loop with no wait in it
+                0x66 => match self.loop_at.filter(|&l| l < self.pos && self.waited) {
                     Some(l) => {
+                        self.waited = false;
                         self.pos = l;
                         continue;
                     }
@@ -197,6 +202,7 @@ impl Player {
                 }
                 _ => 1,
             };
+            self.waited |= self.wait > 0;
             self.pos += len;
             if self.pos >= self.data.len() {
                 self.ended = true;
@@ -355,6 +361,21 @@ mod tests {
         // the loop point lies past the cut, so every read there is "end of data": it must end, not spin
         let mut f = vgm()[..0x46].to_vec();
         f[0x1C..0x20].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mut p = Player::new(std::sync::Arc::new(f));
+        for _ in 0..10 {
+            p.sample();
+        }
+        assert!(p.ended);
+    }
+
+    #[test]
+    fn a_loop_with_no_wait_in_it_ends() {
+        // one sample, then a loop over a single chip write
+        let mut f = vec![0u8; 0x40];
+        f[0x0C..0x10].copy_from_slice(&3_579_545u32.to_le_bytes());
+        f[0x34..0x38].copy_from_slice(&0x0Cu32.to_le_bytes());
+        f.extend_from_slice(&[0x70, 0x50, 0x8E, 0x66]);
+        f[0x1C..0x20].copy_from_slice(&(0x41u32 - 0x1C).to_le_bytes());
         let mut p = Player::new(std::sync::Arc::new(f));
         for _ in 0..10 {
             p.sample();

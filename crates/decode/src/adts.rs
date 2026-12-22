@@ -3,10 +3,10 @@
 
 use std::path::Path;
 
-use aac_decoder::adts::Frame;
+use aac_decoder::{Samples, Speaker, adts::Frame};
 
 use crate::codecs::{FormatDecoder, OpenedCustom, parse_id3v2_text, synchsafe_u32};
-use crate::decode::Tags;
+use crate::decode::{Tags, downmix_to_stereo};
 
 /// ADTS sync with layer 0 (MP3 frames, which share the sync, never have layer 0).
 pub fn is_adts(head: &[u8]) -> bool {
@@ -53,6 +53,45 @@ pub fn open(path: &Path) -> Result<OpenedCustom, String> {
     Err(format!("{}: no AAC audio", path.display()))
 }
 
+/// A decoded AAC block in WAV channel order (AAC's own starts with the centre), into `out`; returns its channel count.
+pub fn wav_order(s: &Samples, out: &mut Vec<f32>) -> usize {
+    use Speaker::*;
+    let (x, ch) = (s.interleaved(), s.channels());
+    out.clear();
+    let Some(speakers) = s.speakers().filter(|sp| ch > 2 && sp.len() == ch) else {
+        out.extend_from_slice(x);
+        return ch;
+    };
+    let rank = |s: &Speaker| match s {
+        FrontLeft => 0,
+        FrontRight => 1,
+        FrontCenter => 2,
+        LowFrequency => 3,
+        RearSurroundLeft => 4,
+        RearSurroundRight => 5,
+        FrontLeftCenter => 6,
+        FrontRightCenter => 7,
+        RearCenter => 8,
+        SurroundLeft | SideSurroundLeft => 9,
+        SurroundRight | SideSurroundRight => 10,
+        _ => 11,
+    };
+    let mut order: Vec<usize> = (0..ch).collect();
+    order.sort_by_key(|&i| rank(&speakers[i]));
+    // 4.0 is front three and one behind, where a WAV's four are two and two: the back one goes to both sides (5.0)
+    let back = (ch == 4 && speakers[order[3]] == RearCenter).then(|| order[3]);
+    for f in x.chunks_exact(ch) {
+        match back {
+            Some(b) => {
+                let half = f[b] * std::f32::consts::FRAC_1_SQRT_2;
+                out.extend([f[order[0]], f[order[1]], f[order[2]], half, half]);
+            }
+            None => out.extend(order.iter().map(|&i| f[i])),
+        }
+    }
+    if back.is_some() { 5 } else { ch }
+}
+
 struct AdtsDec {
     bytes: Vec<u8>,
     offsets: Vec<usize>,
@@ -76,12 +115,9 @@ impl FormatDecoder for AdtsDec {
             if s.is_empty() {
                 continue;
             }
-            let ch = s.channels();
-            let x = s.interleaved();
-            let mut out: Vec<f32> = match ch {
-                1 => x.iter().flat_map(|&v| [v, v]).collect(),
-                _ => x.chunks_exact(ch).flat_map(|c| [c[0], c[1]]).collect(),
-            };
+            let mut x = Vec::new();
+            let ch = wav_order(&s, &mut x);
+            let mut out = downmix_to_stereo(&x, ch);
             let drop = (std::mem::take(&mut self.skip) * 2).min(out.len());
             out.drain(..drop);
             if !out.is_empty() {

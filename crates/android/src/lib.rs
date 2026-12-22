@@ -532,6 +532,7 @@ mod jni_glue {
             }
         }));
         log("starting egui NativeActivity UI");
+        ctx.finish_tag_writes();
         // Each Activity runs its own UI loop and the process (and playback) outlives them; a new Activity starts
         // before Android destroys the old one (#229). The old loop ends on Android's onDestroy (vendor/winit), and
         // eframe's exit then panics looking for the window that is already gone: caught, so this thread returns and

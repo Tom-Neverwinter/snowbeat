@@ -722,6 +722,7 @@ impl CoreContext {
         let me = Arc::clone(self);
         let spawned = std::thread::Builder::new().name("tag-write".into()).spawn(move || {
             let stage = me.db_path.with_file_name("tagwrite");
+            let batch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
             let (mut direct, mut staged, mut failed) = (0, Vec::new(), Vec::new());
             for (path, edit) in jobs {
                 let bytes = match player_core::tagwrite::rewrite(&path, &edit) {
@@ -741,8 +742,9 @@ impl CoreContext {
                     let _ = std::fs::remove_file(&tmp);
                 }
                 let _ = std::fs::create_dir_all(&stage);
-                let tmp = stage.join(format!("{}.bin", staged.len()));
-                match std::fs::write(&tmp, &bytes) {
+                // a name of its own: an earlier batch's unfinished copies may still be here (see `unfinished_tag_writes`)
+                let tmp = stage.join(format!("{batch}-{}.bin", staged.len()));
+                match std::fs::write(&tmp, &bytes).and_then(|()| std::fs::write(tmp.with_extension("path"), path.to_string_lossy().as_bytes())) {
                     Ok(()) => staged.push(format!("{}\t{}", path.display(), tmp.display())),
                     Err(e) => failed.push(e.to_string()),
                 }
@@ -784,9 +786,51 @@ impl CoreContext {
         });
     }
 
+    /// Songs whose new contents were being copied in (`.busy`, see MainActivity) when it failed or the app was
+    /// killed, as "path\tstaged". Only a song that is the start of its staged copy was cut short: one that is whole,
+    /// or was replaced since, is left alone and its copy dropped.
+    fn unfinished_tag_writes(&self) -> Vec<String> {
+        let mut left = Vec::new();
+        for busy in std::fs::read_dir(self.db_path.with_file_name("tagwrite")).into_iter().flatten().flatten().map(|f| f.path()) {
+            if busy.extension().is_none_or(|e| e != "busy") {
+                continue;
+            }
+            let Ok(song) = std::fs::read_to_string(busy.with_extension("path")) else { continue };
+            // can't be read now (its card is out, say): asked again next time
+            let (Ok(now), Ok(whole)) = (std::fs::read(&song), std::fs::read(&busy)) else { continue };
+            if now.len() < whole.len() && whole.starts_with(&now) {
+                left.push(format!("{song}\t{}", busy.display()));
+            } else {
+                let _ = std::fs::remove_file(&busy);
+                let _ = std::fs::remove_file(busy.with_extension("path"));
+            }
+        }
+        left
+    }
+
+    /// Finishes tag saves that were cut off partway, so no song stays cut short. Android asks again first. Called
+    /// when the app's window opens.
+    pub fn finish_tag_writes(self: &Arc<Self>) {
+        if TAG_WRITE_BUSY.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let left = self.unfinished_tag_writes();
+        if !left.is_empty() {
+            self.notify("Finishing a tag save that was interrupted");
+        }
+        if left.is_empty() || !self.platform_call("writeFiles", left.join("\n")) {
+            TAG_WRITE_BUSY.store(false, Ordering::Release);
+        }
+    }
+
     /// `n` files got their new tags (0: refused or failed).
     pub fn files_written(self: &Arc<Self>, n: usize) {
-        let _ = std::fs::remove_dir_all(self.db_path.with_file_name("tagwrite"));
+        // a copy Android began putting into its song and didn't finish stays: that song may be cut short
+        for f in std::fs::read_dir(self.db_path.with_file_name("tagwrite")).into_iter().flatten().flatten().map(|f| f.path()) {
+            if !f.with_extension("busy").exists() {
+                let _ = std::fs::remove_file(f);
+            }
+        }
         TAG_WRITE_BUSY.store(false, Ordering::Release);
         self.notify(match n {
             0 => "No tags were saved".to_string(),
@@ -2257,7 +2301,10 @@ impl PlayerApp {
                 }
                 if !path.is_empty() && !copying && ui.add_enabled(!busy, egui::Button::new("Copy this folder to the music folder")).clicked() {
                     let (id, name) = path.last().cloned().unwrap();
-                    let dest = self.core.music_dir.lock().unwrap().join(name.replace(['/', '\\', ':'], "_"));
+                    let folder = name.replace(['/', '\\', ':'], "_");
+                    // a server's folder called ".." would be the one above Music
+                    let folder = if folder.trim().trim_matches('.').is_empty() { "untitled" } else { &folder };
+                    let dest = self.core.music_dir.lock().unwrap().join(folder);
                     let (n2, ctx2, core) = (Arc::clone(&net), ctx.clone(), Arc::clone(&self.core));
                     let stop = Arc::new(AtomicBool::new(false));
                     {
@@ -2275,8 +2322,13 @@ impl PlayerApp {
                         let mut st = n2.lock().unwrap();
                         st.copying = false;
                         st.status = match res {
-                            Ok(0) => "Nothing new to copy".into(),
-                            Ok(n) => format!("Copied {n} files to {}", dest.display()),
+                            Ok(c) => {
+                                let mut said = if c.files == 0 { "Nothing new to copy".to_string() } else { format!("Copied {} files to {}", c.files, dest.display()) };
+                                if c.kept > 0 {
+                                    said += &format!(". Left {} alone: a different file with that name is already there", c.kept);
+                                }
+                                said
+                            }
                             Err(e) => format!("Copy stopped: {e}"),
                         };
                         drop(st);
@@ -8807,6 +8859,28 @@ mod import_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_millis(300)); // let the rescan it starts finish
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tag_save_cut_off_partway_keeps_the_good_copy() {
+        let root = std::env::temp_dir().join(format!("player-ui-tagcut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (music, stage) = (root.join("music"), root.join("data").join("tagwrite"));
+        std::fs::create_dir_all(&music).unwrap();
+        let core = CoreContext::new(root.join("data"), music.clone(), None);
+        std::fs::create_dir_all(&stage).unwrap();
+        // 1 was cut off, 2 is whole after all, 3 was never begun, 4 is another song by now
+        for (k, ext, on_disk) in [(1, "busy", vec![1; 3]), (2, "busy", vec![1; 10]), (3, "bin", vec![1; 8]), (4, "busy", vec![2; 5])] {
+            std::fs::write(music.join(format!("{k}.mp3")), on_disk).unwrap();
+            std::fs::write(stage.join(format!("7-{k}.{ext}")), [1; 10]).unwrap();
+            std::fs::write(stage.join(format!("7-{k}.path")), music.join(format!("{k}.mp3")).to_string_lossy().as_bytes()).unwrap();
+        }
+        core.files_written(0);
+        assert!(stage.join("7-1.busy").exists() && !stage.join("7-3.bin").exists() && !stage.join("7-3.path").exists());
+        assert_eq!(core.unfinished_tag_writes(), vec![format!("{}\t{}", music.join("1.mp3").display(), stage.join("7-1.busy").display())]);
+        assert!(!stage.join("7-2.busy").exists() && !stage.join("7-4.busy").exists());
         drop(core);
         let _ = std::fs::remove_dir_all(&root);
     }

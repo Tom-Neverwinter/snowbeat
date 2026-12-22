@@ -1302,9 +1302,9 @@ fn custom_decoders_dsf_dsdiff_rf64_ulaw_and_playlists() {
     let mut fallback_map = HashMap::new();
     fallback_map.insert("broadcast.rf64".into(), rf64_path.to_string_lossy().into_owned());
     fallback_map.insert("sacd.dff".into(), dff_path.to_string_lossy().into_owned());
-    assert_eq!(parse_playlist(&m3u_path, &fallback_map), vec![dsf_path.clone(), rf64_path.clone()]);
-    assert_eq!(parse_playlist(&pls_path, &fallback_map), vec![dsf_path.clone(), rf64_path.clone()]);
-    assert_eq!(parse_playlist(&xspf_path, &fallback_map), vec![dff_path.clone()]);
+    assert_eq!(parse_playlist(&m3u_path, &fallback_map).unwrap(), vec![dsf_path.clone(), rf64_path.clone()]);
+    assert_eq!(parse_playlist(&pls_path, &fallback_map).unwrap(), vec![dsf_path.clone(), rf64_path.clone()]);
+    assert_eq!(parse_playlist(&xspf_path, &fallback_map).unwrap(), vec![dff_path.clone()]);
 
     let db_path = dir.join("pl.sqlite");
     let mut lib = Library::open(&db_path).unwrap();
@@ -2724,4 +2724,55 @@ fn mp3_and_aac_line_up_with_the_original() {
         }
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 5.1 AAC (which starts with the centre) is mixed down right: each speaker on its own side, the centre on both.
+#[test]
+fn aac_surround_keeps_its_sides() {
+    use chelys_aac::{Config, Encoder, Rate};
+    let path = std::env::temp_dir().join(format!("player-aac51-{}.aac", std::process::id()));
+    // C L R Ls Rs: which of left and right should carry it
+    for (from, left, right) in [(0, true, true), (1, true, false), (2, false, true), (3, true, false), (4, false, true)] {
+        let mut enc = Encoder::new(Config::new(48_000, 6, Rate::Constant { bits_per_second: 384_000 })).unwrap();
+        let pcm: Vec<f32> = (0..48_000).flat_map(|i| std::array::from_fn::<f32, 6, _>(|c| if c == from { (i as f32 * 0.06).sin() * 0.5 } else { 0.0 })).collect();
+        let mut aac = Vec::new();
+        enc.encode_interleaved(&pcm, &mut aac).unwrap();
+        enc.finish(&mut aac);
+        std::fs::write(&path, aac).unwrap();
+        let mut d = player_core::decode::Decoder::open(&path).unwrap();
+        let (mut l, mut r) = (0f32, 0f32);
+        while let Some(b) = d.next() {
+            for f in b.chunks_exact(2) {
+                (l, r) = (l.max(f[0].abs()), r.max(f[1].abs()));
+            }
+        }
+        assert_eq!((l > 0.05, r > 0.05), (left, right), "channel {from}: left {l}, right {r}");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// A playlist that is there but can't be read is an error, not an empty playlist to write over; saves leave no part file.
+#[test]
+fn an_unreadable_playlist_is_not_replaced() {
+    let dir = std::env::temp_dir().join(format!("player-plread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pl = dir.join("Mix.m3u8");
+    std::fs::create_dir_all(&pl).unwrap(); // a folder in its place: opening it for reading fails
+    let lib = player_core::library::Library::open(&dir.join("l.sqlite")).unwrap();
+    assert!(lib.add_to_playlist(&pl, &dir.join("a.mp3")).is_err());
+    assert!(lib.playlist_paths(&pl).is_err());
+    std::fs::remove_dir(&pl).unwrap();
+    lib.save_playlist(&pl, &[dir.join("a.mp3")]).unwrap();
+    lib.save_playlist(&pl, &[dir.join("b.mp3"), dir.join("a.mp3")]).unwrap();
+    assert!(std::fs::read_to_string(&pl).unwrap().contains("b.mp3"));
+    assert!(!dir.join(".part-Mix.m3u8").exists());
+    // a backup that fails keeps the one before
+    let bak = dir.join("bak.sqlite");
+    lib.backup_to(&bak).unwrap();
+    lib.backup_to(&bak).unwrap();
+    std::fs::create_dir_all(dir.join("bak.sqlite.part/x")).unwrap(); // in the way of the new one
+    assert!(lib.backup_to(&bak).is_err());
+    player_core::library::Library::check_backup(&bak).unwrap();
+    drop(lib);
+    let _ = std::fs::remove_dir_all(&dir);
 }

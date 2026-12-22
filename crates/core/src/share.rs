@@ -228,9 +228,9 @@ impl Read for Body<'_> {
             self.left = size;
         }
         let n = self.r.by_ref().take(self.left.min(out.len() as u64)).read(out)?;
-        if n == 0 {
-            self.done = true;
-            return Ok(0);
+        if n == 0 && !out.is_empty() {
+            // the sender hung up partway: not the end, or half a song would replace a whole one
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.left -= n as u64;
         if !self.chunked && self.left == 0 {
@@ -905,6 +905,17 @@ mod tests {
         let put = http(p, &format!("PUT /New/a.mp3 HTTP/1.1\r\nAuthorization: Basic {auth}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n"));
         assert!(put.starts_with("HTTP/1.1 201"), "{put}");
         assert_eq!(fs::read(root.join("New/a.mp3")).unwrap(), b"abc");
+        // an upload cut off partway, with a length or in chunks, leaves the song that was there
+        for cut in ["Content-Length: 100\r\n\r\nxy", "Transfer-Encoding: chunked\r\n\r\n5\r\nxy", "Transfer-Encoding: chunked\r\n\r\n2\r\nxy\r\n"] {
+            let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+            s.write_all(format!("PUT /New/a.mp3 HTTP/1.1\r\nAuthorization: Basic {auth}\r\n{cut}").as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 507"), "{out}");
+            assert_eq!(fs::read(root.join("New/a.mp3")).unwrap(), b"abc");
+            assert!(!root.join("New/.part-a.mp3").exists());
+        }
         let mv = http(p, &format!("MOVE /New/a.mp3 HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/New/b.mp3\r\nConnection: close\r\n\r\n"));
         assert!(mv.starts_with("HTTP/1.1 201") && root.join("New/b.mp3").exists(), "{mv}");
         let esc = http(p, &format!("MOVE /New/b.mp3 HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/../b.mp3\r\nConnection: close\r\n\r\n"));

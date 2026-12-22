@@ -206,6 +206,16 @@ pub fn downmix_to_stereo(samples: &[f32], ch: usize) -> Vec<f32> {
                 })
                 .collect()
         }
+        // 6.1 (FL, FR, FC, LFE, BC, SL, SR): the back centre to both sides
+        7 => samples
+            .as_chunks::<7>()
+            .0
+            .iter()
+            .flat_map(|f| {
+                let mid = f[2] * C + f[3] * 0.316_2 + f[4] * 0.5;
+                [(f[0] + mid + f[5] * C) * 0.309, (f[1] + mid + f[6] * C) * 0.309]
+            })
+            .collect(),
         _ => samples
             .chunks_exact(ch)
             .flat_map(|f| {
@@ -226,21 +236,42 @@ pub fn downmix_to_stereo(samples: &[f32], ch: usize) -> Vec<f32> {
 
 enum OpusCodec {
     MonoStereo(Box<OpusDecoder>),
-    Surround(OpusMSDecoder),
+    /// With where each channel in WAV order sits in the stream's (empty: as it comes).
+    Surround(OpusMSDecoder, &'static [usize]),
+}
+
+/// Opus surround comes in Vorbis order (L C R, sides, backs, LFE last): where WAV's channels are in it.
+fn vorbis_to_wav(ch: usize) -> &'static [usize] {
+    match ch {
+        3 => &[0, 2, 1],
+        5 => &[0, 2, 1, 3, 4],
+        6 => &[0, 2, 1, 5, 3, 4],
+        7 => &[0, 2, 1, 6, 5, 3, 4],
+        8 => &[0, 2, 1, 7, 5, 6, 3, 4],
+        _ => &[],
+    }
 }
 
 impl OpusCodec {
     fn decode(&mut self, pkt: &[u8], block: &mut [f32]) -> Result<usize, opus_pure::Error> {
         match self {
             Self::MonoStereo(d) => d.decode(pkt, MAX_PACKET_SAMPLES, block),
-            Self::Surround(d) => d.decode(pkt, MAX_PACKET_SAMPLES, block),
+            Self::Surround(d, order) => {
+                let n = d.decode(pkt, MAX_PACKET_SAMPLES, block)?;
+                let ch = order.len();
+                for f in block[..n * ch].chunks_exact_mut(ch.max(1)) {
+                    let was: [f32; 8] = std::array::from_fn(|i| f.get(i).copied().unwrap_or(0.0));
+                    f.iter_mut().zip(*order).for_each(|(x, &i)| *x = was[i]);
+                }
+                Ok(n)
+            }
         }
     }
 
     fn reset(&mut self) -> Result<(), opus_pure::Error> {
         match self {
             Self::MonoStereo(d) => d.reset_state(),
-            Self::Surround(d) => d.reset_state(),
+            Self::Surround(d, _) => d.reset_state(),
         }
     }
 }
@@ -744,7 +775,9 @@ impl Decoder {
             if let Ok(s) = dec.decode(pkt.buf())
                 && !s.is_empty()
             {
-                first = Some((s.interleaved().to_vec(), s.channels(), s.sample_rate()));
+                let mut block = Vec::new();
+                let ch = crate::adts::wav_order(&s, &mut block);
+                first = Some((block, ch, s.sample_rate()));
                 break;
             }
         }
@@ -794,7 +827,8 @@ impl Decoder {
             for s in ms.streams_mut() {
                 s.gain_q8 = i32::from(head.output_gain_q8);
             }
-            OpusCodec::Surround(ms)
+            // family 1 is Vorbis's layouts; the others' channels have no set places
+            OpusCodec::Surround(ms, if head.mapping_family == 1 { vorbis_to_wav(ch) } else { &[] })
         };
         let pre_skip = u64::from(head.pre_skip);
         let trim = Trim::new(head, OPUS_RATE, ch).map_err(err)?;
@@ -919,9 +953,7 @@ impl Decoder {
                         if s.is_empty() {
                             continue;
                         }
-                        *ch = s.channels();
-                        block.clear();
-                        block.extend_from_slice(s.interleaved());
+                        *ch = crate::adts::wav_order(&s, block);
                     }
                     (&block[..], *ch)
                 }
@@ -1214,5 +1246,28 @@ fn cost_per_format() {
             best = best.min(t.elapsed().as_nanos() as f64 / n as f64);
         }
         println!("{f:<12} {best:7.1} ns/frame");
+    }
+}
+
+/// Opus 5.1 comes out in WAV order: a tone put on each speaker in turn is loudest where that speaker belongs.
+#[cfg(test)]
+#[test]
+fn opus_surround_is_put_in_wav_order() {
+    // Vorbis order: L C R Ls Rs LFE; where each belongs in WAV order (L R C LFE Ls Rs)
+    for (from, to) in [(0, 0), (1, 2), (2, 1), (3, 4), (4, 5), (5, 3)] {
+        let mut enc = opus_pure::OpusMSEncoder::new(48_000, 6, 1, opus_pure::Application::Audio).unwrap();
+        let mut dec = OpusCodec::Surround(OpusMSDecoder::new(48_000, 6, 1).unwrap(), vorbis_to_wav(6));
+        let (mut pkt, mut block, mut e) = (vec![0u8; 20_000], vec![0f32; MAX_PACKET_SAMPLES * 6], [0f32; 6]);
+        for k in 0..10 {
+            let mut pcm = vec![0f32; 960 * 6];
+            for i in 0..960 {
+                pcm[i * 6 + from] = ((k * 960 + i) as f32 * std::f32::consts::TAU * 80.0 / 48_000.0).sin() * 0.5;
+            }
+            let n = enc.encode(&pcm, 960, &mut pkt).unwrap();
+            let n = dec.decode(&pkt[..n], &mut block).unwrap();
+            block[..n * 6].chunks_exact(6).for_each(|f| f.iter().zip(&mut e).for_each(|(x, e)| *e += x * x));
+        }
+        let loudest = (0..6).max_by(|a, b| e[*a].total_cmp(&e[*b])).unwrap();
+        assert_eq!(loudest, to, "Vorbis channel {from}: {e:?}");
     }
 }

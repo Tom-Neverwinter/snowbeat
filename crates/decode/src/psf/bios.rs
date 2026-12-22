@@ -611,7 +611,9 @@ impl Psx {
                 let p = (a0 & 3) as usize;
                 let mut prev = 0;
                 let mut e = self.k.chains[p];
-                while e != 0 {
+                let mut guard = 0; // a struct put in twice links to itself
+                while e != 0 && guard < 64 {
+                    guard += 1;
                     let next = self.read32(e);
                     if e == a1 {
                         if prev == 0 {

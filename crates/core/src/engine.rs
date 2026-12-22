@@ -561,8 +561,8 @@ pub fn mix_crossfade_tail<'a>(tail: &mut [f32], incoming: &'a [f32]) -> &'a [f32
         for k in 0..mix_frames {
             let (w_in, w_out) = crossfade_weights((k as f32 + 0.5) * inv);
             let base = k * 2;
-            tail[base] = (tail[base] * w_out + incoming[base] * w_in).clamp(-1.0, 1.0);
-            tail[base + 1] = (tail[base + 1] * w_out + incoming[base + 1] * w_in).clamp(-1.0, 1.0);
+            tail[base] = tail[base] * w_out + incoming[base] * w_in;
+            tail[base + 1] = tail[base + 1] * w_out + incoming[base + 1] * w_in;
         }
     }
     // If incoming was shorter than tail, gently fade the remaining tail frames down to silence.
@@ -639,6 +639,8 @@ struct Run {
     pushed: u64,
     /// Tracks decoded behind the current one on the same stream, not yet reached by the output.
     next: VecDeque<Track>,
+    /// How many songs have ended since the last audio came out of a decoder.
+    silent_songs: usize,
     /// Where to pick up after a faded pause (the fade dropped the audio decoded past it).
     resume_at: Option<u64>,
     /// The track (index, start) whose output level is in the log (once, 3 s in: a silent build shows up in logcat).
@@ -681,6 +683,7 @@ impl Run {
             cur_gain: 1.0,
             fade_in_rem: 0,
             fade_in_total: 0,
+            silent_songs: 0,
             resume_at: None,
             level_logged: None,
             glitches: (0, 0, 0),
@@ -1491,6 +1494,11 @@ impl Run {
                 None => {
                     self.dec = None;
                     self.resamp = None;
+                    self.silent_songs += 1;
+                    // on repeat, a queue with no audio in it would go round without end
+                    if self.silent_songs > self.queue.len() {
+                        return self.stop_at_end("there is no sound in these songs".into());
+                    }
                     // smart fade: one album folder plays gaplessly, crossfade only between albums
                     let same_album = self
                         .next_auto_index(self.dec_index)
@@ -1595,8 +1603,12 @@ impl Run {
                 break pcm;
             }
         };
+        self.silent_songs = 0;
         let g = self.cur_gain;
         let ch = self.out.as_ref().map_or(2, |o| o.ch);
+        // stereo goes on over full scale: the output's limiter brings peaks down cleanly, cutting them here distorts.
+        // Surround has no limiter
+        let max = if ch == 2 { f32::MAX } else { 1.0 };
         if self.fade_in_rem > 0 && self.fade_in_total > 0 {
             let total = self.fade_in_total as f32;
             for frame in pcm.chunks_exact_mut(ch) {
@@ -1609,12 +1621,12 @@ impl Run {
                 };
                 let fg = g * ramp;
                 for s in frame {
-                    *s = (*s * fg).clamp(-1.0, 1.0);
+                    *s = (*s * fg).clamp(-max, max);
                 }
             }
         } else if (g - 1.0).abs() > 1e-4 {
             for s in &mut pcm {
-                *s = (*s * g).clamp(-1.0, 1.0);
+                *s = (*s * g).clamp(-max, max);
             }
         }
         Some(pcm)
@@ -1709,7 +1721,7 @@ impl Run {
             };
             if (next_gain - 1.0).abs() > 1e-4 {
                 for s in &mut chunk {
-                    *s = (*s * next_gain).clamp(-1.0, 1.0);
+                    *s *= next_gain;
                 }
             }
             incoming.extend(chunk);
@@ -1721,6 +1733,9 @@ impl Run {
             let d = crate::sonic::beat_offset(&tail, &incoming, out_rate);
             log(&format!("beat match: {}", d.map_or("tempos differ or no clear beat".into(), |d| format!("next song starts {} ms in", d as u64 * 1000 / out_rate as u64))));
             incoming.drain(..(d.unwrap_or(0) * 2).min(incoming.len()));
+        }
+        if !incoming.is_empty() {
+            self.silent_songs = 0;
         }
         let leftover = mix_crossfade_tail(&mut tail, &incoming).to_vec();
         let next_start = self.pushed;
@@ -1938,6 +1953,7 @@ impl Run {
         self.resume_at = None;
         self.stop_after_current = false; // the sleep timer's "end of track" is used up
         self.stop_after_songs = 0;
+        self.silent_songs = 0;
         (self.out, self.dec, self.resamp) = (None, None, None);
         self.hold.clear();
         self.next.clear();
@@ -2327,6 +2343,69 @@ fn open_out(sh: &Arc<Shared>, rate: u32, ch: usize) -> Result<Out, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 16-bit stereo WAV at 44.1 kHz.
+    fn write_wav(name: &str, samples: &[i16]) -> PathBuf {
+        let data = samples.len() as u32 * 2;
+        let mut b = Vec::new();
+        for (k, v) in [(&b"RIFF"[..], 36 + data), (b"WAVEfmt ", 16)] {
+            b.extend_from_slice(k);
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[1, 0, 2, 0]);
+        b.extend_from_slice(&44_100u32.to_le_bytes());
+        b.extend_from_slice(&176_400u32.to_le_bytes());
+        b.extend_from_slice(&[4, 0, 16, 0]);
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        samples.iter().for_each(|s| b.extend_from_slice(&s.to_le_bytes()));
+        let p = std::env::temp_dir().join(format!("snowbeat-{}-{name}.wav", std::process::id()));
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    /// A loud song turned up by ReplayGain comes out of the limiter as the same tone, not a clipped one.
+    #[test]
+    fn a_boosted_song_reaches_the_limiter_unclipped() {
+        let w = std::f64::consts::TAU * 441.0 / 44_100.0; // 100 samples a cycle
+        let tone: Vec<i16> = (0..88_200).flat_map(|i| [((w * i as f64).sin() * 0.9 * 32_767.0) as i16; 2]).collect();
+        let p = write_wav("boosted", &tone);
+        let mut run = Run::new(Arc::new(Shared::default()));
+        run.dec = Some(Decoder::open(&p).unwrap());
+        run.cur_gain = 2.22;
+        let mut pcm: Vec<f32> = std::iter::from_fn(|| run.decode_next_scaled()).flatten().collect();
+        let mut dsp = crate::dsp::Dsp::default();
+        dsp.set_rate(44_100);
+        dsp.process(&mut pcm);
+        let _ = std::fs::remove_file(p);
+        let left: Vec<f64> = pcm.iter().step_by(2).skip(44_100).take(10_000).map(|x| *x as f64).collect();
+        assert!(left.iter().all(|x| x.abs() <= 0.96));
+        let (mut a, mut b) = (0.0, 0.0);
+        for (i, x) in left.iter().enumerate() {
+            a += x * (w * i as f64).sin() / 5_000.0;
+            b += x * (w * i as f64).cos() / 5_000.0;
+        }
+        let rest = left.iter().enumerate().map(|(i, x)| (x - a * (w * i as f64).sin() - b * (w * i as f64).cos()).powi(2)).sum::<f64>() / 5_000.0;
+        let distortion = (rest / (a * a + b * b)).sqrt();
+        println!("distortion {:.2}%", distortion * 100.0);
+        assert!(distortion < 0.02, "{distortion}"); // clipped first, it was 0.23
+    }
+
+    /// Songs with no audio in them, on repeat: the player stops, rather than starting them over without end. (With
+    /// no output device it stops too, so this says nothing there.)
+    #[test]
+    fn a_queue_without_sound_stops_on_repeat() {
+        let empty = write_wav("empty", &[]);
+        for (queue, repeat) in [(vec![empty.clone()], Repeat::One), (vec![empty.clone(); 3], Repeat::All)] {
+            let e = Engine::new();
+            e.send(Cmd::SetRepeat(repeat));
+            e.send(Cmd::Queue(queue, 0));
+            std::thread::sleep(Duration::from_millis(700));
+            let st = e.status();
+            assert!(st.state == State::Stopped && !st.error.is_empty(), "{repeat:?}: {:?} {}", st.state, st.error);
+        }
+        let _ = std::fs::remove_file(empty);
+    }
 
     /// Plays a 5.1 file (SURROUND_FILE) on the default output with "Surround output" on: it opens 6 channels.
     #[cfg(not(target_os = "android"))]

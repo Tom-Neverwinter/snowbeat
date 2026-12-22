@@ -9,15 +9,18 @@ pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf"];
 
 /// Reads track references from an `.m3u`, `.m3u8`, `.pls`, or `.xspf` file and resolves each entry against
 /// `playlist_path.parent()` or `known_by_filename` (lowercased filename -> full library path).
-pub fn parse_playlist(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Vec<PathBuf> {
-    playlist_entries(playlist_path, known_by_filename).into_iter().filter_map(|(_, p)| p).collect()
+pub fn parse_playlist(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Result<Vec<PathBuf>, String> {
+    Ok(playlist_entries(playlist_path, known_by_filename)?.into_iter().filter_map(|(_, p)| p).collect())
 }
 
 /// Every entry of a playlist file as written, with the song it resolves to on this device (None: a stream URL,
-/// or a song that isn't here, say not copied from the PC yet).
-pub fn playlist_entries(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Vec<(String, Option<PathBuf>)> {
-    let Ok(bytes) = std::fs::read(playlist_path) else {
-        return Vec::new();
+/// or a song that isn't here, say not copied from the PC yet). A file that isn't there has none; one that can't be
+/// read is an error, so nobody saves over it as if it were empty.
+pub fn playlist_entries(playlist_path: &Path, known_by_filename: &HashMap<String, String>) -> Result<Vec<(String, Option<PathBuf>)>, String> {
+    let bytes = match std::fs::read(playlist_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", playlist_path.display())),
     };
     let text = decode_text_lossy(&bytes);
     let ext = playlist_path
@@ -33,13 +36,13 @@ pub fn playlist_entries(playlist_path: &Path, known_by_filename: &HashMap<String
     };
 
     let base_dir = playlist_path.parent().unwrap_or_else(|| Path::new("."));
-    raw_entries
+    Ok(raw_entries
         .into_iter()
         .map(|raw| {
             let p = resolve_entry(&raw, base_dir, known_by_filename);
             (raw, p)
         })
-        .collect()
+        .collect())
 }
 
 /// A line of a written `.m3u8`: a song, with its `#EXTINF` title, artist and length, or an entry kept as written.
@@ -80,7 +83,14 @@ pub fn write_m3u8_lines(out_path: &Path, lines: &[M3uLine]) -> Result<(), String
         s.push_str(&rel);
         s.push('\n');
     }
-    std::fs::write(out_path, s.as_bytes()).map_err(|e| e.to_string())
+    // beside it, then renamed over it: a full disk or a crash leaves the old playlist whole. The name keeps the
+    // extension, as Android only lets apps create files in Music/ that look like music
+    let part = out_path.with_file_name(format!(".part-{}", out_path.file_name().unwrap_or_default().to_string_lossy()));
+    let res = std::fs::write(&part, s.as_bytes()).and_then(|()| std::fs::rename(&part, out_path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res.map_err(|e| e.to_string())
 }
 
 fn decode_text_lossy(bytes: &[u8]) -> String {

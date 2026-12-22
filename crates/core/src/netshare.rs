@@ -121,7 +121,22 @@ pub fn list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
         Kind::Jellyfin => jf_list(s, id)?,
     };
     v.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    number_doubles(&mut v);
     Ok(v)
+}
+
+/// Two files called "01 Intro.flac" (a server's CD1 and CD2 in one list) would be copied to one: the second becomes
+/// "01 Intro (2).flac".
+fn number_doubles(v: &mut [Entry]) {
+    let mut taken = std::collections::HashSet::new();
+    for e in v.iter_mut().filter(|e| !e.dir) {
+        let (base, ext) = e.name.rsplit_once('.').map_or((e.name.clone(), String::new()), |(b, x)| (b.to_string(), format!(".{x}")));
+        let mut k = 2;
+        while !taken.insert(safe_name(&e.name).to_lowercase()) {
+            e.name = format!("{base} ({k}){ext}");
+            k += 1;
+        }
+    }
 }
 
 fn dav_list(s: &Server, url: &str) -> Result<Vec<Entry>, String> {
@@ -185,14 +200,7 @@ fn dlna_list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
                 let mime_ext = res.attribute("protocolInfo").and_then(|p| p.split(':').nth(2)).and_then(ext_for_mime);
                 let Some(ext) = path_ext.filter(|e| wanted(&format!("x.{e}"))).or(mime_ext.map(String::from)) else { continue };
                 let size = res.attribute("size").and_then(|v| v.parse().ok()).unwrap_or(0);
-                // two tracks called "Intro" would be copied to one file, the second over the first
-                let base = safe_name(&title);
-                let taken = |n: &str| out.iter().any(|e: &Entry| !e.dir && e.name.eq_ignore_ascii_case(n));
-                let name = std::iter::once(format!("{base}.{ext}"))
-                    .chain((2..).map(|k| format!("{base} ({k}).{ext}")))
-                    .find(|n| !taken(n))
-                    .unwrap();
-                out.push(Entry { name, dir: false, id: url, size });
+                out.push(Entry { name: format!("{}.{ext}", safe_name(&title)), dir: false, id: url, size });
             }
         }
         start += returned;
@@ -223,15 +231,24 @@ fn safe_name(s: &str) -> String {
     if n.is_empty() { "untitled".into() } else { n }
 }
 
-/// Copies a folder (and its subfolders) into `dest`, skipping files already there at the same size. Returns how many
-/// files were copied. `progress` gets a line of status now and then.
-pub fn copy_folder(s: &Server, id: &str, dest: &Path, progress: &dyn Fn(String), stop: &AtomicBool) -> Result<usize, String> {
-    let mut copied = 0;
+/// What [`copy_folder`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Copied {
+    pub files: usize,
+    /// Left alone: a different file of that name was already there (another album's song, or this one with its tags
+    /// edited since).
+    pub kept: usize,
+}
+
+/// Copies a folder (and its subfolders) into `dest`. A file already there is never replaced. `progress` gets a line
+/// of status now and then.
+pub fn copy_folder(s: &Server, id: &str, dest: &Path, progress: &dyn Fn(String), stop: &AtomicBool) -> Result<Copied, String> {
+    let mut copied = Copied::default();
     copy_into(s, id, dest, progress, stop, &mut copied, 0)?;
     Ok(copied)
 }
 
-fn copy_into(s: &Server, id: &str, dest: &Path, progress: &dyn Fn(String), stop: &AtomicBool, copied: &mut usize, depth: usize) -> Result<(), String> {
+fn copy_into(s: &Server, id: &str, dest: &Path, progress: &dyn Fn(String), stop: &AtomicBool, copied: &mut Copied, depth: usize) -> Result<(), String> {
     if depth > 12 {
         return Ok(());
     }
@@ -245,12 +262,13 @@ fn copy_into(s: &Server, id: &str, dest: &Path, progress: &dyn Fn(String), stop:
             copy_into(s, &e.id, &to, progress, stop, copied, depth + 1)?;
             continue;
         }
-        if std::fs::metadata(&to).is_ok_and(|m| e.size > 0 && m.len() == e.size) {
+        if let Ok(m) = std::fs::metadata(&to) {
+            copied.kept += usize::from(e.size > 0 && m.len() != e.size);
             continue;
         }
         progress(format!("Copying {}", e.name));
         match download(s, &e.id, &to) {
-            Ok(()) => *copied += 1,
+            Ok(()) => copied.files += 1,
             // a cover or lyrics file Android won't let us create next to the music isn't worth stopping for
             Err(err) if is_music(&e.name) => return Err(err),
             Err(err) => player_decode::log(&format!("netshare: skipped {err}")),
@@ -420,6 +438,12 @@ fn download(s: &Server, url: &str, to: &Path) -> Result<(), String> {
         return r.map_err(|e| format!("{}: {e}", to.display()));
     }
     let mut res = request(s, "GET", url, &[], b"")?;
+    // Subsonic answers "you may not download" with HTTP 200 and a message, which is not a song
+    let kind = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if s.kind == Kind::Subsonic && (kind.contains("json") || kind.contains("xml")) {
+        let v: serde_json::Value = serde_json::from_str(&text(res)?).unwrap_or_default();
+        return Err(v["subsonic-response"]["error"]["message"].as_str().unwrap_or("the server refused the download").to_string());
+    }
     // keeps the extension: Android only lets apps create files in Music/ that look like music
     let part: PathBuf = to.with_file_name(format!(".part-{}", to.file_name().and_then(|n| n.to_str()).unwrap_or("download")));
     let r = (|| {
@@ -499,18 +523,50 @@ mod tests {
         assert_eq!(top.len(), 1);
         assert!(top[0].dir && top[0].name == "Band");
         let n = copy_folder(&dav, &top[0].id, &base.join("dav/Band"), &|_| {}, &stop).unwrap();
-        assert_eq!(n, 2, "the song and its cover, not the .exe");
+        assert_eq!(n, Copied { files: 2, kept: 0 }, "the song and its cover, not the .exe");
         assert_eq!(std::fs::read(base.join("dav/Band/Album & Co/01 One.mp3")).unwrap().len(), 5000);
-        assert_eq!(copy_folder(&dav, &top[0].id, &base.join("dav/Band"), &|_| {}, &stop).unwrap(), 0, "already there");
+        assert_eq!(copy_folder(&dav, &top[0].id, &base.join("dav/Band"), &|_| {}, &stop).unwrap(), Copied::default(), "already there");
+        // another song of that name is left alone
+        std::fs::write(base.join("dav/Band/Album & Co/01 One.mp3"), b"mine").unwrap();
+        assert_eq!(copy_folder(&dav, &top[0].id, &base.join("dav/Band"), &|_| {}, &stop).unwrap(), Copied { files: 0, kept: 1 });
+        assert_eq!(std::fs::read(base.join("dav/Band/Album & Co/01 One.mp3")).unwrap(), b"mine");
 
         let dlna = describe(&format!("http://127.0.0.1:{}/dlna/desc.xml", sh.port())).unwrap();
         assert_eq!((dlna.name.as_str(), dlna.kind.clone()), ("T", Kind::Dlna));
         let top = list(&dlna, "").unwrap();
         assert!(top[0].dir && top[0].name == "Band");
         let n = copy_folder(&dlna, &top[0].id, &base.join("dlna/Band"), &|_| {}, &stop).unwrap();
-        assert_eq!(n, 1, "DLNA lists music only");
+        assert_eq!(n.files, 1, "DLNA lists music only");
         assert_eq!(std::fs::read(base.join("dlna/Band/Album & Co/01 One.mp3")).unwrap().len(), 5000);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn songs_of_one_name_get_numbers() {
+        let mut v: Vec<Entry> = ["01 Intro.flac", "01 intro.flac", "01 Intro (2).flac", "02.flac"].map(|n| Entry { name: n.into(), dir: false, id: String::new(), size: 1 }).into();
+        number_doubles(&mut v);
+        let names: std::collections::HashSet<String> = v.iter().map(|e| e.name.to_lowercase()).collect();
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert_eq!((v[0].name.as_str(), v[3].name.as_str()), ("01 Intro.flac", "02.flac"));
+    }
+
+    /// A Subsonic server that refuses a download says so in JSON with HTTP 200: an error, and no file.
+    #[test]
+    fn a_subsonic_refusal_is_not_saved_as_a_song() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let t = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let _ = c.read(&mut [0u8; 4096]);
+            let body = r#"{"subsonic-response":{"status":"failed","error":{"code":50,"message":"not allowed"}}}"#;
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let to = std::env::temp_dir().join(format!("snowbeat-refused-{}.flac", std::process::id()));
+        let s = Server { name: "T".into(), kind: Kind::Subsonic, url: url.clone(), user: "u".into(), password: "p".into() };
+        assert_eq!(download(&s, &url, &to).unwrap_err(), "not allowed");
+        assert!(!to.exists());
+        t.join().unwrap();
     }
 
     /// Finds the media servers on this network and lists the first's top folder.

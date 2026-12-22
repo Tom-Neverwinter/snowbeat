@@ -66,7 +66,7 @@ impl StereoResampler {
             let (p, t) = (f as usize, (f - f.floor()) as f32);
             let (r0, r1) = (&self.table[p * taps..(p + 1) * taps], &self.table[(p + 1) * taps..(p + 2) * taps]);
             let frames = &self.buf[base + 1 - half..base + 1 + half];
-            out.extend(weigh(r0, r1, t, frames).map(|x| x.clamp(-1.0, 1.0)));
+            out.extend(weigh(r0, r1, t, frames));
             self.pos += step;
         }
         // keep only what later outputs can still reach

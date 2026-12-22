@@ -18,6 +18,7 @@ import android.view.WindowInsetsController;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
@@ -411,18 +412,21 @@ public class MainActivity extends NativeActivity {
     /** Files waiting for write permission: their MediaStore uri and the staged new contents. */
     private final ArrayList<Uri> pendingWriteUris = new ArrayList<>();
     private final ArrayList<String> pendingWriteFiles = new ArrayList<>();
+    private final ArrayList<String> pendingWriteSongs = new ArrayList<>();
 
     /** "path\tstaged\n…": asks to change these files (one system dialog), then copies the staged contents in. */
     public void writeFiles(String joined) {
         runOnUiThread(() -> {
             pendingWriteUris.clear();
             pendingWriteFiles.clear();
+            pendingWriteSongs.clear();
             for (String line : joined.split("\n")) {
                 String[] f = line.split("\t", 2);
                 Uri u = f.length == 2 ? mediaUri(f[0]) : null;
                 if (u != null) {
                     pendingWriteUris.add(u);
                     pendingWriteFiles.add(f[1]);
+                    pendingWriteSongs.add(f[0]);
                 }
             }
             if (pendingWriteUris.isEmpty()) {
@@ -582,6 +586,7 @@ public class MainActivity extends NativeActivity {
         if (req == REQ_WRITE) {
             ArrayList<Uri> uris = new ArrayList<>(pendingWriteUris);
             ArrayList<String> files = new ArrayList<>(pendingWriteFiles);
+            ArrayList<String> songs = new ArrayList<>(pendingWriteSongs);
             if (result != RESULT_OK) {
                 Native.filesWritten(0);
                 return;
@@ -589,8 +594,17 @@ public class MainActivity extends NativeActivity {
             new Thread(() -> {
                 int n = 0;
                 for (int k = 0; k < uris.size(); k++) {
-                    try (InputStream in = new FileInputStream(files.get(k)); OutputStream o = getContentResolver().openOutputStream(uris.get(k), "wt")) {
-                        copy(in, o);
+                    try {
+                        File staged = new File(files.get(k));
+                        if (new File(songs.get(k)).getUsableSpace() < staged.length()) throw new IOException("not enough free space");
+                        // opening the song empties it: from here until it's whole again the staged copy is the only
+                        // good one, and its name says so (CoreContext.finish_tag_writes puts it in next time)
+                        File busy = new File(staged.getPath().replaceFirst("\\.bin$", ".busy"));
+                        if (!staged.equals(busy) && !staged.renameTo(busy)) throw new IOException("can't rename the staged copy");
+                        try (InputStream in = new FileInputStream(busy); OutputStream o = getContentResolver().openOutputStream(uris.get(k), "wt")) {
+                            copy(in, o);
+                        }
+                        busy.delete();
                         n++;
                     } catch (Exception e) {
                         Native.notice("Couldn't save tags: " + e.getMessage());
