@@ -232,7 +232,8 @@ impl Viz {
             }
         });
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
-        ui.ctx().request_repaint();
+        // 30 a second, not the screen's 120: the shaders are the most power the app can use
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
 }
 

@@ -1197,3 +1197,22 @@ fn folder_art(path: &Path) -> Option<Vec<u8>> {
     imgs.sort_by_key(rank);
     std::fs::read(imgs.first()?).ok()
 }
+
+/// What decoding costs, in ns per frame, for each file in `DECODE_FILES` (`;` between; `--ignored --nocapture`).
+#[cfg(test)]
+#[test]
+#[ignore]
+fn cost_per_format() {
+    for f in std::env::var("DECODE_FILES").unwrap().split(';') {
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let mut d = Decoder::open(Path::new(f)).unwrap();
+            let (t, mut n) = (std::time::Instant::now(), 0);
+            while let Some(b) = d.next() {
+                n += b.len() / 2;
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / n as f64);
+        }
+        println!("{f:<12} {best:7.1} ns/frame");
+    }
+}

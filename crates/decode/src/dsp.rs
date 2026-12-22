@@ -71,15 +71,16 @@ impl EqSettings {
 /// Samples (256 frames) worked on at a time: small enough to stay in the CPU's first cache.
 const BLOCK: usize = 512;
 
+/// In f64: in f32 the low bands added noise at -70 dB (44.1 kHz) to -45 dB (192 kHz) and missed their curve.
 #[derive(Clone, Copy, Default)]
 struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
     /// Per channel: x1, x2, y1, y2.
-    z: [[f32; 4]; 2],
+    z: [[f64; 4]; 2],
 }
 
 enum Kind {
@@ -93,8 +94,9 @@ enum Kind {
 impl Biquad {
     /// RBJ Audio EQ Cookbook coefficients; keeps the filter state so a change doesn't click.
     fn set(&mut self, kind: Kind, f0: f32, db: f32, q: f32, rate: f32) {
-        let a = 10f32.powf(db / 40.0);
-        let w = 2.0 * PI * f0 / rate;
+        let [f0, db, q, rate] = [f0, db, q, rate].map(f64::from);
+        let a = 10f64.powf(db / 40.0);
+        let w = 2.0 * std::f64::consts::PI * f0 / rate;
         let (sn, cs) = w.sin_cos();
         let (b0, b1, b2, a0, a1, a2) = match kind {
             Kind::Peak => {
@@ -107,7 +109,7 @@ impl Biquad {
             }
             Kind::LowShelf | Kind::HighShelf => {
                 // the given Q (AutoEQ's shelves), else shelf slope 1
-                let al = if q > 0.0 { sn / (2.0 * q) } else { sn / 2.0 * std::f32::consts::SQRT_2 };
+                let al = if q > 0.0 { sn / (2.0 * q) } else { sn / 2.0 * std::f64::consts::SQRT_2 };
                 let s = 2.0 * a.sqrt() * al;
                 let sign = if matches!(kind, Kind::LowShelf) { 1.0 } else { -1.0 };
                 let (ap, am) = (a + 1.0, a - 1.0);
@@ -124,26 +126,79 @@ impl Biquad {
         (self.b0, self.b1, self.b2, self.a1, self.a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
     }
 
-    /// Both channels of a block at once, the state in registers: the EQ's cost is what keeps the CPU awake.
+    #[cfg(not(target_arch = "aarch64"))]
     fn run_block(&mut self, o: &mut [f32]) {
-        let Biquad { b0, b1, b2, a1, a2, z: [l, r] } = *self;
-        let [mut x1, mut x2, mut y1, mut y2]: [[f32; 2]; 4] = std::array::from_fn(|i| [l[i], r[i]]);
         for fr in o.as_chunks_mut::<2>().0 {
-            let x = *fr;
-            for c in 0..2 {
-                fr[c] = b0 * x[c] + b1 * x1[c] + b2 * x2[c] - a1 * y1[c] - a2 * y2[c];
-            }
-            (x2, x1, y2, y1) = (x1, x, y1, *fr);
+            *fr = [self.run(0, fr[0] as f64) as f32, self.run(1, fr[1] as f64) as f32];
         }
-        self.z = std::array::from_fn(|c| [x1[c], x2[c], y1[c], y2[c]]);
     }
 
     #[inline]
-    fn run(&mut self, ch: usize, x: f32) -> f32 {
+    fn run(&mut self, ch: usize, x: f64) -> f64 {
         let z = &mut self.z[ch];
         let y = self.b0 * x + self.b1 * z[0] + self.b2 * z[1] - self.a1 * z[2] - self.a2 * z[3];
         *z = [x, z[0], y, z[2]];
         y
+    }
+}
+
+/// Filters interleaved stereo through `filters` in turn.
+#[cfg(not(target_arch = "aarch64"))]
+fn run_filters(filters: &mut [Biquad], o: &mut [f32]) {
+    filters.iter_mut().for_each(|f| f.run_block(o));
+}
+
+/// Filters interleaved stereo through `filters` in turn, as [`Biquad::run`] does, but four filters at a time, each a
+/// frame behind the one before: independent sums instead of one long chain, which is what a phone's small cores need
+/// to be quick. Written out, as the compiler doesn't find it.
+#[cfg(target_arch = "aarch64")]
+fn run_filters(filters: &mut [Biquad], o: &mut [f32]) {
+    use std::arch::aarch64::*;
+    const K: usize = 4;
+    let (frames, _) = o.as_chunks_mut::<2>();
+    for group in filters.chunks_mut(K) {
+        // a short group is filled up with filters that change nothing
+        let mut f = [Biquad { b0: 1.0, ..Default::default() }; K];
+        f[..group.len()].copy_from_slice(group);
+        // SAFETY: NEON is part of every aarch64 CPU; loads and stores go through arrays of exactly their size
+        unsafe {
+            // one vector per filter: left and right
+            let c = f.map(|f| [f.b0, f.b1, f.b2, f.a1, f.a2].map(|v| vdupq_n_f64(v)));
+            let mut z = f.map(|f| std::array::from_fn::<_, 4, _>(|j| vld1q_f64([f.z[0][j], f.z[1][j]].as_ptr())));
+            let step = |c: &[float64x2_t; 5], z: &mut [float64x2_t; 4], x: float64x2_t| {
+                let y = vfmaq_f64(vmulq_f64(c[2], z[1]), c[1], z[0]);
+                let y = vfmaq_f64(vfmsq_f64(y, c[4], z[3]), c[0], x);
+                let y = vfmsq_f64(y, c[3], z[2]);
+                *z = [x, z[0], y, z[2]];
+                y
+            };
+            // what each filter made last step, for the next one; the first and last steps have fewer filters at work
+            let mut made = [vdupq_n_f64(0.0); K];
+            let n = frames.len();
+            for at in 0..n + K - 1 {
+                let new = if at < n { vcvt_f64_f32(vld1_f32(frames[at].as_ptr())) } else { made[0] };
+                let x = [new, made[0], made[1], made[2]];
+                if at >= K - 1 && at < n {
+                    made = [step(&c[0], &mut z[0], x[0]), step(&c[1], &mut z[1], x[1]), step(&c[2], &mut z[2], x[2]), step(&c[3], &mut z[3], x[3])];
+                } else {
+                    for k in 0..K {
+                        if at >= k && at - k < n {
+                            made[k] = step(&c[k], &mut z[k], x[k]);
+                        }
+                    }
+                }
+                if at >= K - 1 {
+                    vst1_f32(frames[at + 1 - K].as_mut_ptr(), vcvt_f32_f64(made[K - 1]));
+                }
+            }
+            for (f, z) in f.iter_mut().zip(&z) {
+                for (j, v) in z.iter().enumerate() {
+                    (f.z[0][j], f.z[1][j]) = (vgetq_lane_f64::<0>(*v), vgetq_lane_f64::<1>(*v));
+                }
+            }
+        }
+        let len = group.len();
+        group.copy_from_slice(&f[..len]);
     }
 }
 
@@ -240,15 +295,18 @@ pub struct Limiter {
     ahead: usize,
     /// The delayed frames, a ring of `ahead` frames.
     delay: Vec<f32>,
-    /// Frame index of the next input.
-    n: u64,
-    /// Sliding minimum of the needed gain over the last `ahead + 1` frames: (frame, gain), gains increasing.
-    mins: std::collections::VecDeque<(u64, f32)>,
+    /// Where the next frame goes in the rings.
+    slot: usize,
+    /// For the least gain needed over the last `ahead + 1` frames: this round's gains up to `slot`, and after it, for
+    /// each frame of the last round, the least from there to that round's end.
+    needs: Vec<f32>,
+    /// The least of this round's gains.
+    least: f32,
     /// The minimums' last `ahead` values and their sum, for the moving average.
     held: Vec<f32>,
     held_sum: f64,
     gain: f32,
-    /// Frames in a row that needed no limiting.
+    /// Frames in a row (at least) that needed no limiting.
     calm: usize,
 }
 
@@ -257,7 +315,7 @@ impl Limiter {
 
     fn reset(&mut self, rate: u32) {
         let ahead = (rate as usize / 500).max(1);
-        *self = Limiter { rate, ahead, delay: vec![0.0; ahead * 2], held: vec![1.0; ahead], held_sum: ahead as f64, gain: 1.0, ..Default::default() };
+        *self = Limiter { rate, ahead, delay: vec![0.0; ahead * 2], needs: vec![1.0; ahead], least: 1.0, held: vec![1.0; ahead], held_sum: ahead as f64, gain: 1.0, ..Default::default() };
     }
 
     pub fn process(&mut self, o: &mut [f32], rate: u32) {
@@ -267,7 +325,7 @@ impl Limiter {
         for block in o.chunks_mut(BLOCK) {
             // most music never needs limiting: once nothing held asks for less gain, only the delay is left to do
             let idle = self.gain == 1.0 && self.calm > self.ahead * 2;
-            if idle && block.iter().all(|x| x.abs() <= Self::CEILING) {
+            if idle && !block.iter().fold(false, |over, x| over | (x.abs() > Self::CEILING)) {
                 self.delay_only(block);
             } else {
                 self.limit(block);
@@ -276,7 +334,7 @@ impl Limiter {
     }
 
     fn delay_only(&mut self, o: &mut [f32]) {
-        let mut at = (self.n % self.ahead as u64) as usize * 2;
+        let mut at = self.slot * 2;
         for fr in o.as_chunks_mut::<2>().0 {
             let d = &mut self.delay[at..at + 2];
             (fr[0], fr[1], d[0], d[1]) = (d[0], d[1], fr[0], fr[1]);
@@ -285,47 +343,59 @@ impl Limiter {
                 at = 0;
             }
         }
-        self.n += (o.len() / 2) as u64;
-        self.mins.clear();
-        self.mins.push_back((self.n - 1, 1.0));
-        self.held_sum = self.ahead as f64;
+        self.slot = at / 2; // the gains kept are all 1 already
     }
 
-    fn limit(&mut self, o: &mut [f32]) {
+    /// In short passes over a few frames at a time, each simple enough for the CPU to do several at once.
+    fn limit(&mut self, mut o: &mut [f32]) {
+        const N: usize = 64;
         let release = 1.0 - (-1.0 / (0.15 * self.rate as f32)).exp();
-        let ahead = self.ahead as u64;
-        for fr in o.as_chunks_mut::<2>().0 {
-            let peak = fr[0].abs().max(fr[1].abs());
-            let need = if peak > Self::CEILING { Self::CEILING / peak } else { 1.0 };
-            self.calm = if need < 1.0 { 0 } else { self.calm + 1 };
-            while self.mins.back().is_some_and(|&(_, g)| g >= need) {
-                self.mins.pop_back();
+        let per_frame = 1.0 / self.ahead as f64;
+        while o.len() >= 2 {
+            // up to where the rings wrap
+            let n = (o.len() / 2).min(N).min(self.ahead - self.slot);
+            let (part, rest) = o.split_at_mut(n * 2);
+            o = rest;
+            let part = part.as_chunks_mut::<2>().0;
+            let ring = self.slot..self.slot + n;
+            let mut gains = [1.0f32; N];
+            let gains = &mut gains[..n];
+            for (g, fr) in gains.iter_mut().zip(&*part) {
+                let peak = fr[0].abs().max(fr[1].abs());
+                *g = if peak > Self::CEILING { Self::CEILING / peak } else { 1.0 };
             }
-            self.mins.push_back((self.n, need));
-            while self.mins.front().is_some_and(|&(i, _)| i + ahead < self.n) {
-                self.mins.pop_front();
+            // the least gain needed over the look-ahead
+            for (g, needs) in gains.iter_mut().zip(&mut self.needs[ring.clone()]) {
+                let need = *g;
+                self.least = self.least.min(need);
+                *g = self.least.min(std::mem::replace(needs, need));
             }
-            let held = self.mins.front().map_or(1.0, |&(_, g)| g);
-            let slot = (self.n % ahead) as usize;
-            self.held_sum += (held - self.held[slot]) as f64;
-            self.held[slot] = held;
-            // the average reaches a peak's gain exactly when that peak leaves the delay
-            let want = ((self.held_sum / ahead as f64) as f32).min(1.0);
-            self.gain = if want < self.gain { want } else { self.gain + (want - self.gain) * release };
-            if self.gain > 0.99999 {
-                self.gain = 1.0;
+            self.calm = if self.least < 1.0 { 0 } else { self.calm + n };
+            // its moving average, which reaches a peak's gain exactly when that peak leaves the delay; summed exactly
+            // (f32 gains fit an f64 without rounding), so it never drifts
+            for (g, held) in gains.iter_mut().zip(&mut self.held[ring.clone()]) {
+                self.held_sum += *g as f64 - std::mem::replace(held, *g) as f64;
+                *g = ((self.held_sum * per_frame) as f32).min(1.0);
             }
-            let (l, r) = (self.delay[slot * 2], self.delay[slot * 2 + 1]);
-            (self.delay[slot * 2], self.delay[slot * 2 + 1]) = (fr[0], fr[1]);
-            if self.gain < 1.0 {
-                fr[0] = (l * self.gain).clamp(-1.0, 1.0);
-                fr[1] = (r * self.gain).clamp(-1.0, 1.0);
-            } else {
-                (fr[0], fr[1]) = (l, r);
+            for g in gains.iter_mut() {
+                let want = *g;
+                self.gain = if want < self.gain { want } else { self.gain + (want - self.gain) * release };
+                if self.gain > 0.99999 {
+                    self.gain = 1.0;
+                }
+                *g = self.gain;
             }
-            self.n += 1;
-            if self.n % (self.rate as u64 * 10) == 0 {
-                self.held_sum = self.held.iter().map(|&h| h as f64).sum(); // no float drift
+            let delay = &mut self.delay.as_chunks_mut::<2>().0[ring];
+            for ((fr, d), g) in part.iter_mut().zip(delay).zip(&*gains) {
+                let old = std::mem::replace(d, *fr);
+                *fr = [(old[0] * g).clamp(-1.0, 1.0), (old[1] * g).clamp(-1.0, 1.0)];
+            }
+            self.slot += n;
+            if self.slot == self.ahead {
+                for i in (0..self.ahead - 1).rev() {
+                    self.needs[i] = self.needs[i].min(self.needs[i + 1]);
+                }
+                (self.slot, self.least) = (0, 1.0);
             }
         }
     }
@@ -438,9 +508,7 @@ impl Dsp {
         let pre = 10f32.powf(p.preamp / 20.0);
         for block in o.chunks_mut(BLOCK) {
             block.iter_mut().for_each(|x| *x *= pre);
-            for f in &mut self.param_filters {
-                f.run_block(block);
-            }
+            run_filters(&mut self.param_filters, block);
             block.iter_mut().for_each(|x| *x = x.clamp(-1.0, 1.0));
         }
     }
@@ -539,7 +607,7 @@ impl Dsp {
         for (k, b) in self.analyzer.iter_mut().enumerate() {
             let mut e = 0.0;
             for fr in o.chunks_exact(2) {
-                let y = b.run(0, (fr[0] + fr[1]) * 0.5);
+                let y = b.run(0, ((fr[0] + fr[1]) * 0.5) as f64) as f32;
                 e += y * y;
             }
             let db = 10.0 * (e / n).max(1e-12).log10();
@@ -552,18 +620,17 @@ impl Dsp {
 
     /// 3:1 above -30 dBFS with +9 dB make-up: quiet passages come up over road noise, loud ones don't get louder.
     fn process_comp(&mut self, o: &mut [f32]) {
-        const THRESHOLD_DB: f32 = -30.0;
-        const RATIO: f32 = 3.0;
-        const MAKEUP_DB: f32 = 9.0;
+        const THRESHOLD: f32 = 0.031_622_776; // -30 dB
+        const MAKEUP: f32 = 2.818_383; // +9 dB
         let coef = |ms: f32| 1.0 - (-1.0 / (ms / 1000.0 * self.rate as f32)).exp();
         let (attack, release) = (coef(10.0), coef(250.0));
         for fr in o.as_chunks_mut::<2>().0 {
             let peak = fr[0].abs().max(fr[1].abs());
             let k = if peak > self.comp_env { attack } else { release };
             self.comp_env += k * (peak - self.comp_env);
-            let level = 20.0 * self.comp_env.max(1e-6).log10();
-            let reduce = if level > THRESHOLD_DB { (level - THRESHOLD_DB) * (1.0 - 1.0 / RATIO) } else { 0.0 };
-            let g = 10f32.powf((MAKEUP_DB - reduce) / 20.0);
+            // 3:1 takes off two thirds of the dB over the threshold: a cube root squared, far cheaper than log and power
+            let c = (THRESHOLD / self.comp_env.max(THRESHOLD)).cbrt();
+            let g = MAKEUP * c * c;
             fr[0] = (fr[0] * g).clamp(-1.0, 1.0);
             fr[1] = (fr[1] * g).clamp(-1.0, 1.0);
         }
@@ -607,9 +674,7 @@ impl Dsp {
             return;
         }
         for block in o.chunks_mut(BLOCK) {
-            for f in &mut self.filters {
-                f.run_block(block);
-            }
+            run_filters(&mut self.filters, block);
         }
     }
 
@@ -665,15 +730,110 @@ mod tests {
         b.limit(&mut slow);
         assert!(fast == slow, "the limiter's shortcut changed the sound");
 
-        let (mut f, mut g) = (Biquad::default(), Biquad::default());
-        f.set(Kind::Peak, 1_000.0, 6.0, 1.4, 48_000.0);
-        g.set(Kind::Peak, 1_000.0, 6.0, 1.4, 48_000.0);
-        let (mut fast, mut slow) = (v.clone(), v);
-        fast.chunks_mut(BLOCK).for_each(|b| f.run_block(b));
-        for fr in slow.chunks_mut(2) {
-            (fr[0], fr[1]) = (g.run(0, fr[0]), g.run(1, fr[1]));
+        // every group size, over blocks of any length
+        for count in 1..=9 {
+            let mut f = vec![Biquad::default(); count];
+            for (i, f) in f.iter_mut().enumerate() {
+                f.set(Kind::Peak, 60.0 * 2f32.powi(i as i32), 4.0 - i as f32, 1.4, 48_000.0);
+            }
+            let mut g = f.clone();
+            let (mut fast, mut slow) = (v.clone(), v.clone());
+            let mut rest = &mut fast[..];
+            for frames in [1, 3, 4, 5, 256, 7].into_iter().cycle() {
+                let (part, after) = rest.split_at_mut((frames * 2).min(rest.len()));
+                run_filters(&mut f, part);
+                rest = after;
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            for fr in slow.chunks_mut(2) {
+                for (c, x) in fr.iter_mut().enumerate() {
+                    *x = g.iter_mut().fold(*x as f64, |x, g| g.run(c, x)) as f32;
+                }
+            }
+            // the last bit of a float may round differently (-130 dB)
+            let worst = fast.iter().zip(&slow).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(worst < 5e-7, "{count} filters together changed the sound: {worst}");
         }
-        assert!(fast == slow, "the block filter changed the sound");
+    }
+
+    #[test]
+    fn compression_is_three_to_one_above_minus_30_db() {
+        for db in [-70.0f32, -40.0, -30.0, -29.0, -20.0, -12.0, -9.0] {
+            let mut d = Dsp::default();
+            d.set_rate(44_100);
+            d.set_compress(true);
+            let x = 10f32.powf(db / 20.0);
+            let mut v = vec![x; 44_100 * 2 * 3];
+            d.process_comp(&mut v); // steady level: the follower settles on it
+            let got = 20.0 * v.last().unwrap().log10();
+            let want = db + 9.0 - (db + 30.0).max(0.0) * 2.0 / 3.0;
+            assert!((got - want).abs() < 0.01, "{db} dB in: {got} out, {want} expected");
+        }
+    }
+
+    #[test]
+    fn low_bands_stay_clean_at_high_sample_rates() {
+        // 31 Hz +6 dB on a 31 Hz tone, against the same filter worked out here: the noise and a wrong curve both show
+        for rate in [44_100.0f64, 192_000.0] {
+            let (g, w) = (10f64.powf(6.0 / 40.0), 2.0 * std::f64::consts::PI * 31.0 / rate);
+            let al = w.sin() / (2.0 * std::f32::consts::SQRT_2 as f64);
+            let a0 = 1.0 + al / g;
+            let c = [(1.0 + al * g) / a0, -2.0 * w.cos() / a0, (1.0 - al * g) / a0, -2.0 * w.cos() / a0, (1.0 - al / g) / a0];
+            let v: Vec<f32> = (0..rate as usize * 2).flat_map(|i| [(w * i as f64).sin() as f32 * 0.3; 2]).collect();
+            let mut f = [Biquad::default()];
+            f[0].set(Kind::Peak, 31.0, 6.0, std::f32::consts::SQRT_2, rate as f32);
+            let mut out = v.clone();
+            out.chunks_mut(BLOCK).for_each(|b| run_filters(&mut f, b));
+            let (mut z, mut err, mut sig) = ([0.0f64; 4], 0.0, 0.0);
+            for (x, o) in v.iter().step_by(2).zip(out.iter().step_by(2)) {
+                let x = *x as f64;
+                let y = c[0] * x + c[1] * z[0] + c[2] * z[1] - c[3] * z[2] - c[4] * z[3];
+                z = [x, z[0], y, z[2]];
+                (err, sig) = (err + (y - *o as f64).powi(2), sig + y * y);
+            }
+            let db = 10.0 * (err / sig).log10();
+            println!("{rate} Hz: error {db:.0} dB");
+            assert!(db < -130.0, "{rate} Hz: {db:.0} dB");
+        }
+    }
+
+    /// What each stage costs, in ns per frame (`--ignored --nocapture`; on the phone, `taskset 1` for a small core).
+    #[test]
+    #[ignore]
+    fn cost_per_stage() {
+        // noise with a slow swell, 10 s at 44.1 kHz; `loud` crosses the limiter's ceiling often, as mastered music does
+        let mut seed = 1u32;
+        let music = |amp: f32, seed: &mut u32| -> Vec<f32> {
+            (0..882_000)
+                .map(|i| {
+                    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (*seed as f32 / u32::MAX as f32 - 0.5) * 2.0 * amp * (0.75 + 0.25 * (i as f32 * 1e-4).sin())
+                })
+                .collect()
+        };
+        let (calm, loud) = (music(0.5, &mut seed), music(1.3, &mut seed));
+        let text: String = (1..=10).map(|i| format!("Filter {i}: ON PK Fc {} Hz Gain -2.0 dB Q 1.0\n", i * 300)).collect();
+        let time = |what: &str, v: &[f32], set: &dyn Fn(&mut Dsp)| {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let (mut d, mut v) = (Dsp::default(), v.to_vec());
+                d.set_rate(44_100);
+                set(&mut d);
+                let t = std::time::Instant::now();
+                v.chunks_mut(22_050).for_each(|b| d.process(b));
+                best = best.min(t.elapsed().as_nanos() as f64 / (v.len() / 2) as f64);
+                std::hint::black_box(&v);
+            }
+            println!("{what:<28} {best:7.1} ns/frame");
+        };
+        time("limiter, idle", &calm, &|_| ());
+        time("limiter, working", &loud, &|_| ());
+        time("+ 10-band EQ", &calm, &|d| d.set(EqSettings { on: true, gains: [1.0; 10], bass: 0.0, treble: 0.0 }));
+        time("+ correction, 10 filters", &calm, &|d| d.set_parametric(ParametricEq::parse("x", &text)));
+        time("+ compression", &calm, &|d| d.set_compress(true));
+        time("+ crossfeed", &calm, &|d| d.set_stereo(Stereo::Crossfeed));
     }
 
     #[test]
