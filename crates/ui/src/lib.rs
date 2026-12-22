@@ -1767,6 +1767,8 @@ pub struct PlayerApp {
     /// When (egui time) the screen was last touched or a key pressed: animations wind down after a while.
     last_input: f64,
     cached_items: Vec<Item>,
+    /// The playlists songs can be added to: (path, name).
+    cached_playlists: Vec<(String, String)>,
     cached_node_key: String,
     cached_rev: u64,
     cached_summary: (i64, i64, i64, i64, i64),
@@ -2015,6 +2017,7 @@ impl PlayerApp {
             ime_scrolled: None,
             last_input: 0.0,
             cached_items: Vec::new(),
+            cached_playlists: Vec::new(),
             cached_node_key: String::new(),
             cached_rev: 0,
             cached_summary: (0, 0, 0, 0, 0),
@@ -2549,10 +2552,10 @@ impl PlayerApp {
 
         let node = self.active_browse_node();
         if (node != self.cached_node_key || rev != self.cached_rev)
-            && let Some((items, summary)) = self.ensure_lib().map(|lib| {
+            && let Some((items, summary, playlists)) = self.ensure_lib().map(|lib| {
                 let sum = lib.summary_counts();
                 let it = Self::resolve_node_items(lib, &node, sum);
-                (it, sum)
+                (it, sum, lib.editable_playlists())
             })
         {
             let mut letter_map = [None; 27];
@@ -2564,6 +2567,7 @@ impl PlayerApp {
             }
             self.cached_letter_first_idx = letter_map;
             self.cached_items = items;
+            self.cached_playlists = playlists;
             self.cached_summary = summary;
             self.cached_node_key = node;
             self.cached_rev = rev;
@@ -3181,7 +3185,7 @@ impl PlayerApp {
                 self.show_toast(format!("Added {n} to the queue"), None);
                 done = true;
             }
-            let pls = self.core.open_lib().map(|l| l.editable_playlists()).unwrap_or_default();
+            let pls = self.cached_playlists.clone();
             ui.add_enabled_ui(!pls.is_empty(), |ui| {
                 ui.menu_button("Add to playlist", |ui| {
                     for (pl, name) in &pls {
@@ -3477,7 +3481,7 @@ impl PlayerApp {
     fn draw_press_menu(&mut self, ctx: &egui::Context) {
         let Some((path, node)) = self.press_menu.take() else { return };
         let actions = self.press_actions();
-        let pls = self.core.open_lib().map(|l| l.editable_playlists()).unwrap_or_default();
+        let pls = self.cached_playlists.clone();
         let mut chosen: Option<(&str, String)> = None;
         let modal = egui::Modal::new(egui::Id::unique("press_menu")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 360.0));

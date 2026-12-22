@@ -241,6 +241,9 @@ struct Shared {
     mono: AtomicBool,
     /// Ask Android for the offloaded output (battery saver): the DSP holds seconds of audio and the CPU sleeps.
     offload: AtomicBool,
+    /// The last output opened was an offloaded one.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    offloaded: AtomicBool,
     /// The sample format a bit-perfect USB output wants (Android `AudioFormat` encodings): 0 = our float, 2 =
     /// 16-bit, 22 = 32-bit integer. The mixer is bypassed only when the stream matches the DAC's mode exactly.
     out_fmt: std::sync::atomic::AtomicI32,
@@ -269,6 +272,7 @@ impl Default for Shared {
             buf: Mutex::new(VecDeque::new()),
             played: AtomicU64::new(0),
             offload: AtomicBool::new(false),
+            offloaded: AtomicBool::new(false),
             surround: AtomicBool::new(false),
             out_fmt: std::sync::atomic::AtomicI32::new(0),
             fmt_gen: AtomicU64::new(0),
@@ -2264,12 +2268,22 @@ fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
     sh.lost.store(false, Relaxed);
     // AAUDIO_PERFORMANCE_MODE_POWER_SAVING_OFFLOADED (Android 16): our PCM, through the DSP's own big buffer
     const OFFLOADED: i32 = 13;
+    let after_offloaded = sh.offloaded.swap(false, Relaxed);
     if sh.offload.load(Relaxed) && sh.out_fmt.load(Relaxed) == 0 {
-        match try_open(AudioPerformanceMode::__Unknown(OFFLOADED), false) {
+        let mut res = try_open(AudioPerformanceMode::__Unknown(OFFLOADED), false);
+        // the DSP can still be letting go of the output just closed (a skip): a moment later it takes the new one
+        for wait in 1..=4 {
+            let (Err(e), true) = (&res, after_offloaded) else { break };
+            log(&format!("offloaded output not free yet ({e}), try {wait}"));
+            std::thread::sleep(Duration::from_millis(60));
+            res = try_open(AudioPerformanceMode::__Unknown(OFFLOADED), false);
+        }
+        match res {
             Ok(s) if s.performance_mode() == AudioPerformanceMode::__Unknown(OFFLOADED) => {
                 // it offers ~24 s; 3 s still lets the CPU sleep, and keeps volume, EQ and pause quick
                 let holds = s.set_buffer_size_in_frames(rate as i32 * 3).unwrap_or(rate as i32 * 3).max(0) as u32;
                 log(&format!("output at {rate} Hz offloaded, holding {holds} frames"));
+                sh.offloaded.store(true, Relaxed);
                 return Ok(Out { rate, ch: 2, holds, waiting: std::cell::Cell::new(true), s });
             }
             Ok(_) => log("offloaded output not granted; using power saving"),
