@@ -175,6 +175,8 @@ impl Resp<'_> {
 
 fn serve(ctx: &Ctx, s: TcpStream) -> io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    // a client that stops reading holds a thread and one of MAX_CONNS; long enough for a TV on pause
+    s.set_write_timeout(Some(Duration::from_secs(600)))?;
     let mut w = s.try_clone()?;
     let mut r = BufReader::new(s);
     while let Some(req) = read_req(&mut r)? {
@@ -321,18 +323,31 @@ fn handle(ctx: &Ctx, req: &Req, body: &mut Body, resp: &mut Resp) -> io::Result<
             let same = fs::canonicalize(&dest).is_ok_and(|d| d == src);
             let inside = !same
                 && dest.ancestors().find(|a| a.exists()).and_then(|a| fs::canonicalize(a).ok()).is_some_and(|a| a.starts_with(&src));
-            if inside || (same && req.method == "COPY") {
+            // a folder moved over the one it's in: replacing that would delete it
+            let around = !same && fs::canonicalize(&dest).is_ok_and(|d| src.starts_with(d));
+            if inside || around || (same && req.method == "COPY") {
                 return resp.status("409 Conflict");
             }
             let existed = dest.exists() && !same;
             if existed && req.h("overwrite") == Some("F") {
                 return resp.status("412 Precondition Failed");
             }
-            // a file is replaced by the rename or copy itself; a folder (or a folder onto a file) needs the old one gone
-            if existed && (dest.is_dir() || full.is_dir()) {
-                let _ = if dest.is_dir() { fs::remove_dir_all(&dest) } else { fs::remove_file(&dest) };
+            let remove = |p: &Path| if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
+            // what's there is put aside until the new one is complete: a full disk must not cost it
+            let aside = existed.then(|| dest.with_file_name(format!(".part-old-{}", dest.file_name().unwrap_or_default().to_string_lossy())));
+            if let Some(a) = &aside {
+                let _ = remove(a);
+                if fs::rename(&dest, a).is_err() {
+                    return resp.status("409 Conflict");
+                }
             }
             let r = if req.method == "MOVE" { fs::rename(&full, &dest) } else { copy_tree(&full, &dest) };
+            if r.is_err() && !same && req.method == "COPY" {
+                let _ = remove(&dest);
+            }
+            if let Some(a) = &aside {
+                let _ = if r.is_ok() { remove(a) } else { fs::rename(a, &dest) };
+            }
             match r {
                 Ok(()) => resp.status(if existed { "204 No Content" } else { "201 Created" }),
                 Err(_) => resp.status("409 Conflict"),
@@ -925,6 +940,15 @@ mod tests {
         assert!(mv.starts_with("HTTP/1.1 201") && fs::read(root.join("new/b.mp3")).is_ok(), "{mv}");
         let mv = http(p, &format!("MOVE /new HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/New\r\nConnection: close\r\n\r\n"));
         assert!(mv.starts_with("HTTP/1.1 201"), "{mv}");
+        // a folder moved over the one it's in is refused instead of deleting both; one copied over another replaces it
+        fs::create_dir_all(root.join("Al/Al")).unwrap();
+        fs::write(root.join("Al/Al/s.mp3"), b"song").unwrap();
+        let req = |m: &str, from: &str, to: &str| http(p, &format!("{m} {from} HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}{to}\r\nConnection: close\r\n\r\n"));
+        assert!(req("MOVE", "/Al/Al", "/Al").starts_with("HTTP/1.1 409") && req("MOVE", "/Al/Al/s.mp3", "/Al").starts_with("HTTP/1.1 409"));
+        fs::create_dir_all(root.join("Other")).unwrap();
+        fs::write(root.join("Other/old.mp3"), b"old").unwrap();
+        assert!(req("COPY", "/Al/Al", "/Other").starts_with("HTTP/1.1 204"));
+        assert!(root.join("Al/Al/s.mp3").exists() && root.join("Other/s.mp3").exists() && !root.join("Other/old.mp3").exists() && !root.join(".part-old-Other").exists());
         // copying a folder into itself is refused instead of filling the disk
         let cp = http(p, &format!("COPY /New HTTP/1.1\r\nAuthorization: Basic {auth}\r\nDestination: http://x:{p}/New/inner\r\nConnection: close\r\n\r\n"));
         assert!(cp.starts_with("HTTP/1.1 409") && !root.join("New/inner").exists(), "{cp}");

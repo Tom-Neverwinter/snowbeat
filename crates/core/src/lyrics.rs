@@ -98,13 +98,19 @@ impl Lyrics {
     }
 }
 
+/// `song.<ext>` beside the song. None for one song out of a file with many (a CUE sheet, NSF, GBS): the file beside it
+/// would be the same one for all of them.
+pub fn beside(song: &Path, ext: &str) -> Option<std::path::PathBuf> {
+    (player_decode::cue::split(song).is_none() && player_decode::codecs::split_song(song).is_none()).then(|| song.with_extension(ext))
+}
+
 /// The lyrics as written (LRC or plain): `song.lrc` or `song.ttml` beside the song, else synced ID3 lyrics
 /// (SYLT), else its tags. TTML and SYLT come back as LRC.
 pub fn raw_text(song: &Path) -> Option<String> {
-    std::fs::read(song.with_extension("lrc"))
-        .ok()
+    beside(song, "lrc")
+        .and_then(|p| std::fs::read(p).ok())
         .map(|b| String::from_utf8(b.clone()).unwrap_or_else(|_| b.iter().map(|&c| c as char).collect()))
-        .or_else(|| ttml_to_lrc(&std::fs::read_to_string(song.with_extension("ttml")).ok()?))
+        .or_else(|| ttml_to_lrc(&std::fs::read_to_string(beside(song, "ttml")?).ok()?))
         .or_else(|| sylt(song))
         .or_else(|| crate::decode::embedded_lyrics(song))
 }

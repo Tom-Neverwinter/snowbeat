@@ -255,6 +255,9 @@ struct Shared {
     out_ch: std::sync::atomic::AtomicUsize,
     /// Frames handed to the output that it hasn't played yet (offloaded: seconds), so the position is what's heard.
     unheard: AtomicU64,
+    /// Frames handed to the open output, silence included, and where in that count the last sound ended.
+    given: AtomicU64,
+    sound_end: AtomicU64,
     /// Offloaded, the output takes seconds at a time, so `heard` moves in steps: what it was when last looked at, and
     /// when. The position counts on from there.
     heard_at: Mutex<Option<(u64, Instant)>>,
@@ -278,6 +281,8 @@ impl Default for Shared {
             fmt_gen: AtomicU64::new(0),
             out_ch: std::sync::atomic::AtomicUsize::new(2),
             unheard: AtomicU64::new(0),
+            given: AtomicU64::new(0),
+            sound_end: AtomicU64::new(0),
             heard_at: Mutex::new(None),
             dry: AtomicU64::new(0),
             contended: AtomicU64::new(0),
@@ -441,6 +446,12 @@ impl Engine {
     /// Drains any completed/skipped track outcomes recorded since the last poll.
     pub fn drain_outcomes(&self) -> Vec<TrackOutcome> {
         std::mem::take(&mut *self.sh.outcomes.lock().unwrap())
+    }
+
+    /// Wakes everyone in [`Engine::wait`]: something shown beside the status changed (a like).
+    pub fn nudge(&self) {
+        self.sh.status.lock().unwrap().seq += 1;
+        self.sh.cv.notify_all();
     }
 
     /// Waits up to `timeout` for the status to move past `seq`, then returns it.
@@ -649,7 +660,7 @@ struct Run {
     pushed: u64,
     /// Tracks decoded behind the current one on the same stream, not yet reached by the output.
     next: VecDeque<Track>,
-    /// How many songs have ended since the last audio came out of a decoder.
+    /// How many songs have ended since the last audio went to the output.
     silent_songs: usize,
     /// Where to pick up after a faded pause (the fade dropped the audio decoded past it).
     resume_at: Option<u64>,
@@ -721,8 +732,16 @@ impl Run {
         {
             // the song's volume note may have changed since it opened (the decoder may already be on the next song)
             d.gain_note = crate::decode::GAIN_NOTES.lock().unwrap().get(p).copied().unwrap_or_default();
-            if self.dec_index == self.index {
-                self.sh.status.lock().unwrap().song_speed = d.gain_note.speed;
+            let speed = d.gain_note.speed;
+            if self.dec_index == self.index && self.sh.status.lock().unwrap().song_speed != speed {
+                // what was heard so far was at the old speed: count on from here
+                let at = snapshot(&self.sh).pos_ms;
+                *self.sh.heard_at.lock().unwrap() = None;
+                let mut s = self.sh.status.lock().unwrap();
+                if self.state != State::Stopped {
+                    (s.base_ms, s.start) = (at, heard(&self.sh));
+                }
+                s.song_speed = speed;
             }
         }
         if let Some(d) = &self.dec {
@@ -827,8 +846,10 @@ impl Run {
     /// How long to sleep with the buffer full. Offloaded, longer (the CPU's sleep is the point of it), but up for the
     /// moment the next song starts.
     fn idle_wait(&self) -> Duration {
-        let Some(o) = self.out.as_ref().filter(|o| o.holds > 0) else { return Duration::from_millis(200) };
-        let to_next = self.next.front().map_or(u64::MAX, |t| t.start.saturating_sub(heard(&self.sh)).saturating_mul(1000) / o.rate.max(1) as u64);
+        let rate = self.out.as_ref().map_or(48_000, |o| o.rate.max(1) as u64);
+        // where the next song starts, or with nothing left to decode, where the sound ends
+        let next = self.next.front().map(|t| t.start).or(self.dec.is_none().then_some(self.pushed));
+        let to_next = next.map_or(u64::MAX, |at| at.saturating_sub(heard(&self.sh)).saturating_mul(1000) / rate);
         Duration::from_millis(to_next.saturating_add(10).min(500))
     }
 
@@ -1081,11 +1102,17 @@ impl Run {
             Cmd::StopAfterSongs(n) => {
                 self.stop_after_current = n == 1;
                 self.stop_after_songs = n.saturating_sub(1);
+                if n == 1 && self.state != State::Stopped {
+                    self.unchain();
+                }
                 self.sync_settings_status();
             }
             Cmd::StopAfterCurrent(on) => {
                 self.stop_after_current = on;
                 self.stop_after_songs = 0;
+                if on && self.state != State::Stopped {
+                    self.unchain();
+                }
                 self.sync_settings_status();
             }
             Cmd::SetSkipSilence(on) => {
@@ -1154,10 +1181,12 @@ impl Run {
             }
             Cmd::Play => match self.state {
                 State::Paused => {
-                    if let Some(ms) = self.resume_at.take() {
+                    let faded = self.resume_at.take();
+                    if let Some(ms) = faded {
                         self.seek(ms);
                     }
-                    if self.smooth_fade {
+                    // an offloaded output paused with its audio still in it: a fade would come seconds later
+                    if self.smooth_fade && faded.is_some() {
                         // the same length as the pause fade-out, at least ~16 ms
                         let rate = self.out.as_ref().map_or(48_000, |o| o.rate) as usize;
                         let frames = (rate * self.pause_fade_ms as usize / 1000).max(rate / 60);
@@ -1295,6 +1324,7 @@ impl Run {
     /// index fixed. Before a queue change that could move it, this drops that and reopens the current song where
     /// it is, so the change takes effect; without it, the next song played under this one's title, or twice.
     fn unchain(&mut self) {
+        self.catch_up();
         if !self.next.is_empty() || self.dec_index != self.index {
             let at = snapshot(&self.sh).pos_ms;
             self.next.clear();
@@ -1433,6 +1463,7 @@ impl Run {
             let mut incoming = Vec::with_capacity(tail.len());
             while incoming.len() < tail.len() {
                 let Some(pcm) = self.decode_next_scaled() else { break };
+                self.silent_songs = 0;
                 incoming.extend(pcm);
             }
             let left = mix_crossfade_tail(&mut tail, &incoming).to_vec();
@@ -1444,23 +1475,13 @@ impl Run {
         self.publish(t, err);
     }
 
-    fn pump(&mut self) {
-        if self.sh.lost.swap(false, Relaxed)
-            && let Some((rate, ch)) = self.out.as_ref().map(|o| (o.rate, o.ch))
-        {
-            // the route changed (Android Auto, Bluetooth, headphones): a new stream on whatever is now the default
-            log("output lost; reopening");
-            self.out = None;
-            match open_out(&self.sh, rate, ch) {
-                Ok(o) => self.out = Some(o),
-                Err(e) => return self.stop(e),
-            }
-        }
+    /// Brings the position up to what the output has played, and past a gapless boundary the song too.
+    fn catch_up(&mut self) {
         if let Some(o) = &self.out {
-            self.sh.unheard.store(o.unheard(), Relaxed);
-            *self.sh.heard_at.lock().unwrap() = (o.holds > 0 && !o.waiting.get()).then(|| (heard(&self.sh), Instant::now()));
+            self.sh.unheard.store(o.unheard(self.sh.sound_end.load(Relaxed)), Relaxed);
+            *self.sh.heard_at.lock().unwrap() =
+                (o.holds > 0 && !o.waiting.get() && self.state == State::Playing).then(|| (heard(&self.sh), Instant::now()));
         }
-        // the output passed a gapless boundary: the next track is now the one heard
         let played = heard(&self.sh);
         while self.next.front().is_some_and(|t| t.start <= played) {
             self.emit_outcome(false);
@@ -1469,6 +1490,30 @@ impl Run {
             self.publish(t, String::new());
             self.song_started();
         }
+    }
+
+    fn pump(&mut self) {
+        if self.sh.lost.swap(false, Relaxed)
+            && let Some((rate, ch)) = self.out.as_ref().map(|o| (o.rate, o.ch))
+        {
+            // the route changed (Android Auto, Bluetooth, headphones): a new stream on whatever is now the default
+            log("output lost; reopening");
+            if self.out.as_ref().is_some_and(|o| o.holds > 0) {
+                // it goes with seconds of audio in it: decode those again, from what was last heard
+                self.catch_up();
+                self.seek(snapshot(&self.sh).pos_ms);
+                if self.state == State::Stopped {
+                    return;
+                }
+            } else {
+                self.out = None;
+                match open_out(&self.sh, rate, ch) {
+                    Ok(o) => self.out = Some(o),
+                    Err(e) => return self.stop(e),
+                }
+            }
+        }
+        self.catch_up();
         // an offloaded output asks for all it holds at its first call: start it once that much is decoded
         if let Some(o) = self.out.as_ref().filter(|o| o.waiting.get())
             && (self.buffered() >= o.holds as usize * o.ch || self.dec.is_none())
@@ -1495,6 +1540,9 @@ impl Run {
             }
             match self.decode_audible() {
                 Some(pcm) => {
+                    if !pcm.is_empty() {
+                        self.silent_songs = 0;
+                    }
                     if xfade_cap == 0 {
                         self.pushed += (pcm.len() / self.out.as_ref().map_or(2, |o| o.ch)) as u64;
                         self.sh.buf.lock().unwrap().extend(pcm);
@@ -1550,7 +1598,7 @@ impl Run {
                 move_samples(&mut self.hold, &mut self.sh.buf.lock().unwrap(), n);
                 self.pushed += (n / 2) as u64;
             }
-        } else if buffered == 0 && self.hold.is_empty() && self.next.is_empty() {
+        } else if buffered == 0 && self.hold.is_empty() && self.next.is_empty() && self.sh.unheard.load(Relaxed) == 0 {
             self.emit_outcome(false);
             if let Some(next_i) = self.next_auto_index(self.dec_index) {
                 self.used_repeat(next_i);
@@ -1621,7 +1669,6 @@ impl Run {
                 break pcm;
             }
         };
-        self.silent_songs = 0;
         let g = self.cur_gain;
         let ch = self.out.as_ref().map_or(2, |o| o.ch);
         // stereo goes on over full scale: the output's limiter brings peaks down cleanly, cutting them here distorts.
@@ -1709,7 +1756,7 @@ impl Run {
 
         // a surround song next: no blend (it's stereo); it starts on its own surround output after this one ends
         let opened = opened.filter(|(_, d)| self.surround_ch(d) == 2);
-        let Some((next_i, mut next_d)) = opened else {
+        let Some((next_i, next_d)) = opened else {
             // End of queue (`Repeat::Off`): flush the final track's natural tail untouched.
             self.pushed += (tail.len() / 2) as u64;
             self.sh.buf.lock().unwrap().extend(tail);
@@ -1724,19 +1771,21 @@ impl Run {
             out_rate = next_d.rate;
         }
 
-        let mut next_rs = (next_d.rate != out_rate).then(|| StereoResampler::new(next_d.rate, out_rate));
+        let next_rs = (next_d.rate != out_rate).then(|| StereoResampler::new(next_d.rate, out_rate));
         let next_gain = compute_gain(&next_d, self.rg_mode, self.album_gain, self.prevent_clipping, self.preamp_db, self.untagged_db);
+
+        let t = Track::new(next_i, &self.queue[next_i], &next_d, self.pushed, next_gain);
+        // the next song is the one decoding from here; what the time-stretch still holds is the old one's
+        (self.dec_index, self.dec, self.resamp) = (next_i, Some(next_d), next_rs);
+        (self.stretch, self.pitch_rs) = (None, None);
 
         // a second extra: beat matching may drop up to a beat from the start
         let want = tail.len() + if BEAT_MATCH.load(Relaxed) { out_rate as usize * 2 } else { 0 };
         let mut incoming = Vec::with_capacity(want + 4096);
         while incoming.len() < want {
-            let Some(raw) = next_d.next() else { break };
-            let mut chunk = if let Some(rs) = &mut next_rs {
-                rs.process(&raw)
-            } else {
-                raw
-            };
+            let Some(raw) = self.dec.as_mut().and_then(|d| d.next()) else { break };
+            let chunk = if let Some(rs) = &mut self.resamp { rs.process(&raw) } else { raw };
+            let mut chunk = self.speed_stages(chunk);
             if (next_gain - 1.0).abs() > 1e-4 {
                 for s in &mut chunk {
                     *s *= next_gain;
@@ -1756,8 +1805,6 @@ impl Run {
             self.silent_songs = 0;
         }
         let leftover = mix_crossfade_tail(&mut tail, &incoming).to_vec();
-        let next_start = self.pushed;
-        let t = Track::new(next_i, &self.queue[next_i], &next_d, next_start, next_gain);
         self.next.push_back(t);
 
         self.pushed += (tail.len() / 2) as u64;
@@ -1769,9 +1816,6 @@ impl Run {
         }
         self.cur_gain = next_gain;
         self.fade_in_rem = 0;
-        self.dec_index = next_i;
-        self.dec = Some(next_d);
-        self.resamp = next_rs;
     }
 
     /// The decoder reached the end: when the following track has the same rate, decode it straight on (gapless).
@@ -1939,6 +1983,10 @@ impl Run {
                 self.fade_in_total = frames.max(64);
                 self.fade_in_rem = self.fade_in_total;
             }
+            // a fresh output that isn't offloaded runs at once
+            if let Some(o) = self.out.as_ref().filter(|o| self.state == State::Paused && o.holds == 0) {
+                let _ = o.pause();
+            }
             let mut s = self.sh.status.lock().unwrap();
             s.start = played_now;
             // the output may have reopened at the song's own rate: the position is counted in its frames
@@ -1953,7 +2001,10 @@ impl Run {
     fn pause(&mut self) {
         if self.state == State::Playing {
             let offloaded = self.out.as_ref().is_some_and(|o| o.holds > 0);
-            if self.smooth_fade && !offloaded && self.fade_out(self.pause_fade_ms) {
+            let faded = self.smooth_fade && !offloaded && self.fade_out(self.pause_fade_ms);
+            // the next song may have begun during the fade: the position is then in that one
+            self.catch_up();
+            if faded {
                 self.resume_at = Some(snapshot(&self.sh).pos_ms);
             }
             if let Some(o) = &self.out {
@@ -2102,7 +2153,12 @@ fn fill(sh: &Shared, o: &mut [f32]) {
         sh.played.fetch_add((n / sh.out_ch.load(Relaxed)) as u64, Relaxed);
         n
     };
-    let stereo = sh.out_ch.load(Relaxed) == 2;
+    let ch = sh.out_ch.load(Relaxed);
+    let given = sh.given.fetch_add((o.len() / ch) as u64, Relaxed);
+    if n > 0 {
+        sh.sound_end.store(given + (n / ch) as u64, Relaxed);
+    }
+    let stereo = ch == 2;
     // surround: EQ, balance and the spectrum bars are stereo, so only the meter
     if stereo {
         sh.dsp.lock().unwrap().process(&mut o[..n]);
@@ -2212,7 +2268,11 @@ fn max_out_channels() -> usize {
 #[cfg(target_os = "android")]
 fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
     sh.out_ch.store(2, Relaxed);
-    sh.dsp.lock().unwrap().set_rate(rate);
+    {
+        let mut dsp = sh.dsp.lock().unwrap();
+        dsp.set_rate(rate);
+        dsp.set_full_scale(sh.out_fmt.load(Relaxed) != 0);
+    }
     use ndk::audio::*;
     let try_open = |perf: AudioPerformanceMode, start: bool| -> Result<AudioStream, String> {
         let (s, l) = (sh.clone(), sh.clone());
@@ -2262,7 +2322,9 @@ fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
         }
         Ok(st)
     };
-    sh.unheard.store(0, Relaxed);
+    for n in [&sh.unheard, &sh.given, &sh.sound_end] {
+        n.store(0, Relaxed);
+    }
     *sh.heard_at.lock().unwrap() = None;
     // a fresh output has nothing to reopen for (a setting change before anything played asked for one)
     sh.lost.store(false, Relaxed);
@@ -2314,9 +2376,10 @@ impl Out {
         self.s.x_run_count().max(0) as u64
     }
 
-    /// Frames taken but not yet played (only offloaded outputs hold enough to matter).
-    fn unheard(&self) -> u64 {
-        if self.holds == 0 { 0 } else { (self.s.frames_written() - self.s.frames_read()).max(0) as u64 }
+    /// Frames of sound taken but not yet played, `sound_end` being where the last of it is (only offloaded outputs
+    /// hold enough to matter). The silence they get after the last song doesn't count, or it would never end.
+    fn unheard(&self, sound_end: u64) -> u64 {
+        if self.holds == 0 { 0 } else { sound_end.saturating_sub(self.s.frames_read().max(0) as u64) }
     }
 
 
@@ -2331,7 +2394,7 @@ impl Out {
         cpal::traits::StreamTrait::play(&self.s)
     }
 
-    fn unheard(&self) -> u64 {
+    fn unheard(&self, _sound_end: u64) -> u64 {
         0
     }
 
@@ -2435,6 +2498,41 @@ mod tests {
             assert!(st.state == State::Stopped && !st.error.is_empty(), "{repeat:?}: {:?} {}", st.state, st.error);
         }
         let _ = std::fs::remove_file(empty);
+    }
+
+    /// The same with silence in the files, and "Skip silence" on, which throws all of it away.
+    #[test]
+    fn silent_songs_with_skip_silence_stop_on_repeat() {
+        let silent = write_wav("silent", &[0; 88_200]);
+        let e = Engine::new();
+        e.send(Cmd::SetSkipSilence(true));
+        e.send(Cmd::SetRepeat(Repeat::One));
+        e.send(Cmd::Queue(vec![silent.clone()], 0));
+        std::thread::sleep(Duration::from_millis(700));
+        let st = e.status();
+        let _ = std::fs::remove_file(silent);
+        assert!(st.state == State::Stopped && !st.error.is_empty(), "{:?} {}", st.state, st.error);
+    }
+
+    /// Giving a song its own speed partway through keeps the place in it.
+    #[test]
+    fn a_songs_own_speed_keeps_the_place() {
+        let p = write_wav("speed", &[0; 88_200]);
+        let mut run = Run::new(Arc::new(Shared::default()));
+        run.dec = Some(Decoder::open(&p).unwrap());
+        run.queue = vec![p.clone()];
+        run.state = State::Playing;
+        {
+            let mut s = run.sh.status.lock().unwrap();
+            (s.state, s.rate) = (State::Playing, 44_100);
+        }
+        run.sh.played.store(44_100 * 120, Relaxed); // two minutes in
+        let note = crate::decode::GainNote { speed: 1.5, ..Default::default() };
+        crate::decode::GAIN_NOTES.lock().unwrap().insert(p.clone(), note);
+        run.refresh_cur_gain();
+        assert_eq!((snapshot(&run.sh).pos_ms, snapshot(&run.sh).song_speed), (120_000, 1.5));
+        crate::decode::GAIN_NOTES.lock().unwrap().remove(&p);
+        let _ = std::fs::remove_file(p);
     }
 
     /// Plays a 5.1 file (SURROUND_FILE) on the default output with "Surround output" on: it opens 6 channels.

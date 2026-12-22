@@ -350,7 +350,8 @@ pub fn detect_holiday(genre: &str, folder: &str, title: &str, album: &str) -> bo
 }
 
 /// Settings that sign in somewhere: left out of backups, which people keep in shared places.
-const LOGINS: &str = "'share_pass', 'kodi_pass', 'ha_token', 'lastfm_key', 'lastfm_secret', 'lastfm_session', 'lb_token'";
+/// `share_on` too: sharing switched on by a backup without its password would be open to anyone.
+const LOGINS: &str = "'share_pass', 'share_on', 'kodi_pass', 'ha_token', 'lastfm_key', 'lastfm_secret', 'lastfm_session', 'lb_token'";
 
 impl Library {
     /// Before the backup `new` replaces the library `old`: this device's logins, which backups don't have, go along.
@@ -395,13 +396,14 @@ impl Library {
         let db = Connection::open(path).map_err(|e| e.to_string())?;
         // Configure busy_timeout FIRST so concurrent background scans never cause instant SQLITE_BUSY errors.
         db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        // for each connection, unlike the journal mode: safe with WAL, and without it every write waits for the disk
+        let _ = db.pragma_update(None, "synchronous", "NORMAL");
 
         let ready_set = SCHEMA_READY.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
         let needs_init = !ready_set.lock().unwrap().contains(path);
         if needs_init {
             // WAL: the scan writes while browsing reads, each on its own connection.
             db.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
-            let _ = db.pragma_update(None, "synchronous", "NORMAL");
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS tracks(
                     path TEXT PRIMARY KEY, folder TEXT NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
@@ -432,12 +434,14 @@ impl Library {
                     at INTEGER NOT NULL,
                     ms INTEGER NOT NULL);
                  CREATE INDEX IF NOT EXISTS plays_log_at ON plays_log(at);
+                 CREATE INDEX IF NOT EXISTS plays_log_path ON plays_log(path);
                  CREATE INDEX IF NOT EXISTS tracks_title_ci ON tracks(lower(trim(title)));
                  CREATE TABLE IF NOT EXISTS bookmarks(
                     id INTEGER PRIMARY KEY,
                     path TEXT NOT NULL,
                     pos_ms INTEGER NOT NULL,
                     created INTEGER NOT NULL);
+                 CREATE INDEX IF NOT EXISTS bookmarks_path ON bookmarks(path);
                  CREATE TABLE IF NOT EXISTS lyrics_edit(path TEXT PRIMARY KEY, text TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS loudness_checked(path TEXT PRIMARY KEY);
                  CREATE TABLE IF NOT EXISTS art_override(folder TEXT PRIMARY KEY, image TEXT NOT NULL);
@@ -571,6 +575,16 @@ impl Library {
         Ok(())
     }
 
+    /// Several settings in one write to the disk.
+    pub fn set_settings(&self, all: &[(&str, &str)]) -> Result<(), String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        let tx = self.db.unchecked_transaction().map_err(e)?;
+        for (k, v) in all {
+            self.set_setting(k, v)?;
+        }
+        tx.commit().map_err(e)
+    }
+
     pub fn season_mode(&self) -> SeasonMode {
         self.get_setting("season_mode").map(|s| SeasonMode::parse(&s)).unwrap_or_default()
     }
@@ -634,6 +648,46 @@ impl Library {
         }
         let gone: Vec<String> = known.keys().filter(|k| !seen.contains(*k) && !not_read(k)).cloned().collect();
 
+        // Moved or renamed: ratings, play counts, bookmarks and the rest go with the song. Before any tag is read, as
+        // stars in tags would count as this device's own, and as a scan cut short would find the song known next time.
+        let mut by_size: HashMap<i64, Vec<(&Path, &String, i64)>> = HashMap::new();
+        for (p, key, mtime, size) in to_probe.iter().filter(|(_, key, ..)| !known.contains_key(key)) {
+            by_size.entry(*size).or_default().push((p, key, *mtime));
+        }
+        let moved: Vec<(&String, &String)> = gone
+            .iter()
+            .filter_map(|g| {
+                let (mtime, size) = known[g];
+                let same_size = by_size.get(&size)?;
+                let only = |same: &dyn Fn(&(&Path, &String, i64)) -> bool| {
+                    let mut to = same_size.iter().filter(|n| same(n));
+                    to.next().filter(|_| to.next().is_none()).map(|n| n.1)
+                };
+                // the name first: the songs of a CUE sheet all have the sheet's size and time
+                let to = only(&|n| n.0.file_name() == Path::new(g).file_name()).or_else(|| only(&|n| n.2 == mtime))?;
+                (!Path::new(g).exists()).then_some((g, to))
+            })
+            .collect();
+        if !moved.is_empty() {
+            let tables: Vec<String> = {
+                let mut q = self
+                    .db
+                    .prepare(
+                        "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c ON c.name = 'path'
+                         WHERE m.type = 'table' AND m.name NOT IN ('tracks', 'credits', 'playlists')",
+                    )
+                    .map_err(e)?;
+                q.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?
+            };
+            let tx = self.db.transaction().map_err(e)?;
+            for (from, to) in moved {
+                for t in &tables {
+                    tx.execute(&format!("UPDATE OR IGNORE {t} SET path = ?2 WHERE path = ?1"), [from, to]).map_err(e)?;
+                }
+            }
+            tx.commit().map_err(e)?;
+        }
+
         let mut changed = 0usize;
         // Decode tags in batches of 80 OUTSIDE any SQLite write lock, then commit each batch in < 5 ms.
         for chunk in to_probe.chunks(80) {
@@ -678,29 +732,8 @@ impl Library {
         }
 
         if !gone.is_empty() {
-            let new: Vec<_> = to_probe.iter().filter(|(_, key, ..)| !known.contains_key(key)).collect();
-            let tables: Vec<String> = {
-                let mut q = self
-                    .db
-                    .prepare(
-                        "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c ON c.name = 'path'
-                         WHERE m.type = 'table' AND m.name NOT IN ('tracks', 'credits', 'playlists')",
-                    )
-                    .map_err(e)?;
-                q.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?
-            };
             let tx = self.db.transaction().map_err(e)?;
             for g in &gone {
-                // moved or renamed: ratings, play counts, bookmarks and the rest go with the song
-                let name = Path::new(g).file_name();
-                let mut to = new.iter().filter(|(p, _, mtime, size)| *size == known[g].1 && (p.file_name() == name || *mtime == known[g].0));
-                if let (Some((_, to, ..)), None) = (to.next(), to.next())
-                    && !Path::new(g).exists()
-                {
-                    for t in &tables {
-                        tx.execute(&format!("UPDATE OR IGNORE {t} SET path = ?2 WHERE path = ?1"), [g, to]).map_err(e)?;
-                    }
-                }
                 tx.execute("DELETE FROM tracks WHERE path = ?1", [g]).map_err(e)?;
                 tx.execute("DELETE FROM credits WHERE path = ?1", [g]).map_err(e)?;
                 changed += 1;
@@ -2439,7 +2472,7 @@ impl Library {
         }
         self.db.execute("INSERT OR REPLACE INTO lyrics_edit(path, text) VALUES(?1, ?2)", [path, text]).map_err(e)?;
         self.db.execute("UPDATE tracks SET lyrics = ?2 WHERE path = ?1", [path, text]).map_err(e)?;
-        Ok(std::fs::write(Path::new(path).with_extension("lrc"), text).is_ok())
+        Ok(crate::lyrics::beside(Path::new(path), "lrc").is_some_and(|p| std::fs::write(p, text).is_ok()))
     }
 
     /// Fills the temp table `hits(path, n)`: how often each track was played (our log plus Last.fm scrobbles matched by

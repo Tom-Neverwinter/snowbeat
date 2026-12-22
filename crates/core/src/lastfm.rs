@@ -43,7 +43,26 @@ pub fn sign(params: &[(String, String)], secret: &str) -> String {
 }
 
 /// A signed POST; the answer's text, or Last.fm's error message.
-fn call(base: &str, mut params: Vec<(String, String)>, secret: &str) -> Result<String, String> {
+/// Why a call failed; `refused`: Last.fm won't ever take this one (a song it doesn't know, a wrong time), so asking
+/// again is no use.
+struct Failed {
+    msg: String,
+    refused: bool,
+}
+
+impl From<String> for Failed {
+    fn from(msg: String) -> Self {
+        Self { msg, refused: false }
+    }
+}
+
+impl From<Failed> for String {
+    fn from(f: Failed) -> Self {
+        f.msg
+    }
+}
+
+fn call(base: &str, mut params: Vec<(String, String)>, secret: &str) -> Result<String, Failed> {
     let sig = sign(&params, secret);
     params.push(("api_sig".into(), sig));
     params.push(("format".into(), "json".into()));
@@ -54,10 +73,12 @@ fn call(base: &str, mut params: Vec<(String, String)>, secret: &str) -> Result<S
     let status = res.status().as_u16();
     let body = res.body_mut().with_config().limit(1 << 20).read_to_string().map_err(|e| crate::net::error_text(&e))?;
     if let Some(msg) = json_str(&body, "message").filter(|_| body.contains("\"error\"")) {
-        return Err(msg);
+        let code = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["error"].as_i64());
+        // 6: invalid parameters, 7: invalid resource
+        return Err(Failed { msg, refused: matches!(code, Some(6 | 7)) });
     }
     if status >= 400 {
-        return Err(format!("HTTP {status}"));
+        return Err(format!("HTTP {status}").into());
     }
     Ok(body)
 }
@@ -72,7 +93,7 @@ pub fn mobile_session(base: &str, key: &str, secret: &str, user: &str, password:
     json_str(&body, "key").ok_or_else(|| "no session in Last.fm's answer".into())
 }
 
-/// Up to 50 scrobbles in one request.
+/// Up to 50 scrobbles in one request. One that Last.fm refuses is given up, or all later ones would wait behind it.
 pub fn scrobble(base: &str, c: &Creds, items: &[Pending]) -> Result<(), String> {
     let mut params = vec![p("method", "track.scrobble"), p("api_key", &c.key), p("sk", &c.session)];
     for (i, t) in items.iter().take(50).enumerate() {
@@ -86,13 +107,26 @@ pub fn scrobble(base: &str, c: &Creds, items: &[Pending]) -> Result<(), String> 
             params.push(p(&format!("duration[{i}]"), t.dur_s.to_string()));
         }
     }
-    call(base, params, &c.secret).map(|_| ())
+    match call(base, params, &c.secret) {
+        Err(f) if f.refused && items.len() > 1 => items.iter().take(50).try_for_each(|t| scrobble(base, c, std::slice::from_ref(t))),
+        r => given_up(r),
+    }
+}
+
+fn given_up(r: Result<String, Failed>) -> Result<(), String> {
+    match r {
+        Err(f) if f.refused => {
+            player_decode::log(&format!("Last.fm refused one: {}", f.msg));
+            Ok(())
+        }
+        r => Ok(r.map(|_| ())?),
+    }
 }
 
 /// track.love, or track.unlove with `on` false.
 pub fn love(base: &str, c: &Creds, artist: &str, title: &str, on: bool) -> Result<(), String> {
     let method = if on { "track.love" } else { "track.unlove" };
-    call(base, vec![p("method", method), p("artist", artist), p("track", title), p("api_key", &c.key), p("sk", &c.session)], &c.secret).map(|_| ())
+    given_up(call(base, vec![p("method", method), p("artist", artist), p("track", title), p("api_key", &c.key), p("sk", &c.session)], &c.secret))
 }
 
 /// A song's top tags on Last.fm, most-used first (only the API key is needed).
@@ -286,6 +320,11 @@ mod tests {
 
         let (url, h) = serve(r#"{"error":9,"message":"Invalid session key - Please re-authenticate"}"#);
         assert_eq!(love(&url, &c, "A", "B", true).unwrap_err(), "Invalid session key - Please re-authenticate");
+        h.join().unwrap();
+
+        // a song Last.fm doesn't know is given up, so what's queued behind it still goes out
+        let (url, h) = serve(r#"{"error":6,"message":"Track not found"}"#);
+        love(&url, &c, "A", "B", true).unwrap();
         h.join().unwrap();
     }
 }

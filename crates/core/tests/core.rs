@@ -1168,7 +1168,20 @@ fn custom_decoders_dsf_dsdiff_rf64_ulaw_and_playlists() {
         dsf_pcm.extend_from_slice(&b);
     }
     assert_eq!(dsf_pcm.len(), pcm_frames * 2);
-    // Skip 64-tap FIR warmup and confirm clean reconstructed 1 kHz sine energy
+    // the noise DSD has above hearing isn't folded into it: what's left beside the tone, below 20 kHz, is far down
+    let left: Vec<f32> = dsf_pcm.iter().step_by(2).skip(200).take(1764).copied().collect(); // 20 cycles of 1 kHz
+    let bin = |hz: f64| {
+        let (mut a, mut b) = (0.0, 0.0);
+        for (i, x) in left.iter().enumerate() {
+            let w = std::f64::consts::TAU * hz * i as f64 / 88_200.0;
+            (a, b) = (a + *x as f64 * w.cos(), b + *x as f64 * w.sin());
+        }
+        (a * a + b * b).sqrt() / 882.0
+    };
+    let noise = (1..400).filter(|k| !(18..23).contains(k)).map(|k| bin(k as f64 * 50.0).powi(2)).sum::<f64>().sqrt();
+    println!("DSD: tone {:.3}, noise below 20 kHz {:.1} dB under it", bin(1000.0), 20.0 * (bin(1000.0) / noise).log10());
+    assert!(noise < bin(1000.0) / 100.0, "{noise}");
+    // Skip the FIR's warmup and confirm clean reconstructed 1 kHz sine energy
     let dsf_rms = (dsf_pcm[128..].iter().map(|s| s * s).sum::<f32>() / (dsf_pcm.len() - 128) as f32).sqrt();
     assert!(dsf_rms > 0.35 && dsf_rms < 0.70, "DSF decimated RMS {dsf_rms}");
 
@@ -2383,7 +2396,16 @@ fn wavpack_plays_with_its_ape_tags_and_seeks() {
     let dir = std::env::temp_dir().join(format!("player-wv-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.wv");
-    std::fs::write(&path, wv).unwrap();
+    std::fs::write(&path, &wv).unwrap();
+    // one bad byte in the middle: that block is silent, the rest of the song still plays, in time
+    let bad = dir.join("bad.wv");
+    let mid = wv.len() / 2;
+    wv[mid] ^= 0x55;
+    std::fs::write(&bad, wv).unwrap();
+    let mut d = player_core::decode::Decoder::open(&bad).unwrap();
+    let pcm: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+    assert_eq!(pcm.len(), src.len());
+    assert!((pcm[pcm.len() - 100] * 32_768.0 - src[src.len() - 100] as f32).abs() < 0.5);
 
     let mut d = player_core::decode::Decoder::open(&path).unwrap();
     assert_eq!((d.rate, d.frames), (rate, Some(rate as u64 * 3)));
@@ -2437,12 +2459,13 @@ fn aac_and_he_aac_play_at_their_real_rate() {
         let mut d = player_core::decode::Decoder::open(&path).unwrap();
         assert_eq!(d.rate, 44_100, "{name}");
         let n = d.frames.unwrap();
-        // Symphonia 0.5 ignores the edit list, so the encoder's padding counts too
-        assert!((86_000..96_000).contains(&n), "{name}: 2 s long: {n}");
+        // the encoder's delay and padding, which the edit list has, don't count
+        assert_eq!(n, 88_200, "{name}");
         let mut out = Vec::new();
         while let Some(b) = d.next() {
             out.extend(b);
         }
+        assert_eq!(out.len(), 88_200 * 2, "{name}");
         let mid = &out[44_100..44_100 * 3];
         let rms = (mid.iter().map(|v| v * v).sum::<f32>() / mid.len() as f32).sqrt();
         assert!((0.2..0.4).contains(&rms), "{name}: {rms}");
@@ -2815,15 +2838,43 @@ fn moved_songs_unreadable_folders_and_logins() {
     let now = lib.tracks("all").unwrap()[0].0.clone();
     assert_eq!((plays(std::path::Path::new(&now)), plays(&m.join("a.flac"))), (Some(7), None));
 
+    // stars in the song's own tags don't take the place of what this device knows; the songs of a CUE sheet, all with
+    // the sheet's size and time, move too
+    let old = m.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    encode_pcm(&pcm, 44_100, &Tags { title: "B".into(), ..Tags::default() }, &old.join("b.mp3"), EncodeFormat::Mp3 { kbps: 128 }).unwrap();
+    let five = player_core::tagwrite::TagEdit { rating: Some(5), ..Default::default() };
+    let rated = player_core::tagwrite::rewrite(&old.join("b.mp3"), &five).unwrap();
+    std::fs::write(old.join("b.mp3"), rated).unwrap();
+    encode_pcm(&pcm.repeat(2), 44_100, &Tags::default(), &old.join("album.flac"), EncodeFormat::Flac).unwrap();
+    std::fs::write(old.join("album.cue"), "FILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 00:01:00\n").unwrap();
+    lib.update(&m).unwrap();
+    let cue = lib.tracks("all").unwrap().into_iter().find(|t| t.1 == "Two").unwrap().0;
+    raw.execute("DELETE FROM rating_imported", []).unwrap();
+    for p in [old.join("b.mp3").to_string_lossy().into_owned(), cue.clone()] {
+        raw.execute("INSERT OR REPLACE INTO stats(path, plays) VALUES(?1, 9)", [p]).unwrap();
+    }
+    std::fs::rename(&old, m.join("newer")).unwrap();
+    lib.update(&m).unwrap();
+    assert_eq!(plays(&m.join("newer").join("b.mp3")), Some(9));
+    assert_eq!(plays(std::path::Path::new(&cue.replace("old", "newer"))), Some(9), "{cue}");
+    // one song's lyrics out of many in a file don't become the file's
+    lib.save_lyrics(&cue.replace("old", "newer"), "la la").unwrap();
+    assert!(!m.join("newer/album.lrc").exists());
+    std::fs::remove_dir_all(m.join("newer")).unwrap();
+    lib.update(&m).unwrap();
+
     assert!(lib.update(&root.join("card that is out")).is_err());
     assert!(lib.force_rebuild(&root.join("card that is out")).is_err());
     assert_eq!(lib.count().unwrap(), 1);
 
     lib.set_setting("ha_token", "very-secret-token").unwrap();
     lib.set_setting("theme", "midnight").unwrap();
+    lib.set_setting("share_on", "1").unwrap();
     let bak = root.join("bak.sqlite");
     lib.backup_to(&bak).unwrap();
     assert!(!std::fs::read(&bak).unwrap().windows(17).any(|w| w == b"very-secret-token"));
+    assert_eq!(Library::open(&bak).unwrap().get_setting("share_on"), None, "sharing without its password");
     Library::keep_logins(&db, &bak).unwrap();
     let back = Library::open(&bak).unwrap();
     assert_eq!((back.get_setting("ha_token").as_deref(), back.get_setting("theme").as_deref()), (Some("very-secret-token"), Some("midnight")));
@@ -2864,12 +2915,14 @@ fn odd_m4a_files() {
     enc.finish(&mut mp4).unwrap();
     let tagged = dir.join("tagged.mp3");
     let mut b = b"ID3\x03\0\0\0\0\x08\0".to_vec();
+    b.extend_from_slice(b"TIT2\0\0\0\x05\0\0\0Name");
     b.resize(10 + 1024, 0);
     b.extend_from_slice(&mp4);
     b.extend_from_slice(b"TAG");
     b.resize(b.len() + 125, b' ');
     std::fs::write(&tagged, b).unwrap();
     let mut d = player_core::decode::Decoder::open(&tagged).unwrap();
+    assert_eq!(d.tags.title, "Name");
     let whole: usize = std::iter::from_fn(|| d.next()).map(|b| b.len()).sum();
     assert!(whole > 80_000, "{whole}");
     d.seek(500).unwrap();
@@ -2882,5 +2935,80 @@ fn odd_m4a_files() {
         std::fs::write(&p, b).unwrap();
         let _ = player_core::decode::Decoder::open(&p); // must come back, whatever it says
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seeking far into an Opus file skips the way there without decoding it, and lands on the same samples.
+#[test]
+fn opus_seeks_land_where_decoding_does() {
+    use player_core::decode::{Decoder, Tags};
+    use player_core::encode::{EncodeFormat, encode_pcm};
+    let dir = std::env::temp_dir().join(format!("player-opusseek-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // a rising tone, so every place sounds different
+    let pcm: Vec<f32> = (0..48_000 * 12).flat_map(|i| {
+        let t = i as f64 / 48_000.0;
+        [((200.0 + 50.0 * t) * t * std::f64::consts::TAU).sin() as f32 * 0.5; 2]
+    }).collect();
+    let p = dir.join("a.opus");
+    encode_pcm(&pcm, 48_000, &Tags::default(), &p, EncodeFormat::Opus { kbps: 128 }).unwrap();
+    let mut d = Decoder::open(&p).unwrap();
+    let all: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+    assert_eq!(all.len(), pcm.len());
+    for ms in [50, 9_000, 3_000] {
+        d.seek(ms).unwrap();
+        let got: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+        let want = &all[ms as usize * 96..];
+        assert_eq!(got.len(), want.len(), "{ms} ms");
+        let off = got.iter().zip(want).take(96_000).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(off < 0.02, "{ms} ms: {off}");
+    }
+    // a damaged page costs its own second, not the rest of the song
+    let mut b = std::fs::read(&p).unwrap();
+    let mid = b.len() / 2;
+    b[mid] ^= 0x55;
+    std::fs::write(&p, b).unwrap();
+    let mut d = Decoder::open(&p).unwrap();
+    let left: usize = std::iter::from_fn(|| d.next()).map(|b| b.len()).sum();
+    assert!(left > pcm.len() * 3 / 4, "{left} of {}", pcm.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Infinities and NaN in a damaged file of floats don't get out of the decoder.
+#[test]
+fn broken_floats_are_silenced() {
+    let vals = [0.5f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25, 1e30];
+    let mut b = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x03\0\x02\0".to_vec();
+    b.extend(44_100u32.to_le_bytes());
+    b.extend((44_100u32 * 8).to_le_bytes());
+    b.extend([8, 0, 32, 0]);
+    b.extend(b"data");
+    b.extend((vals.len() as u32 * 4 * 1000).to_le_bytes());
+    for _ in 0..1000 {
+        vals.iter().for_each(|v| b.extend(v.to_le_bytes()));
+    }
+    let n = b.len() as u32 - 8;
+    b[4..8].copy_from_slice(&n.to_le_bytes());
+    let p = std::env::temp_dir().join(format!("player-nan-{}.wav", std::process::id()));
+    std::fs::write(&p, b).unwrap();
+    let mut d = player_core::decode::Decoder::open(&p).unwrap();
+    let got: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+    assert_eq!(got.len(), 6000);
+    assert!(got.iter().all(|x| x.abs() <= 16.0) && got[0] == 0.5 && got[4] == -0.25, "{:?}", &got[..6]);
+    let _ = std::fs::remove_file(p);
+}
+
+/// Adding a song to a playlist keeps the names of its radio stations.
+#[test]
+fn playlist_edits_keep_stream_names() {
+    let dir = std::env::temp_dir().join(format!("player-extinf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pl = dir.join("Radio.m3u");
+    std::fs::write(&pl, "#EXTM3U\n#EXTINF:-1,My Station\n#EXTGRP:News\nhttp://example.invalid/live\n").unwrap();
+    let lib = player_core::library::Library::open(&dir.join("l.sqlite")).unwrap();
+    lib.add_to_playlist(&pl, &[dir.join("a.mp3")]).unwrap();
+    let t = std::fs::read_to_string(&pl).unwrap();
+    assert!(t.contains("#EXTINF:-1,My Station\n#EXTGRP:News\nhttp://example.invalid/live\n") && t.contains("a.mp3"), "{t}");
+    drop(lib);
     let _ = std::fs::remove_dir_all(&dir);
 }

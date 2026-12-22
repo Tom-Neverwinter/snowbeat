@@ -16,7 +16,7 @@ pub fn parse_playlist(playlist_path: &Path, known_by_filename: &ByName) -> Resul
     Ok(playlist_entries(playlist_path, known_by_filename)?.into_iter().filter_map(|(_, p)| p).collect())
 }
 
-/// Every entry of a playlist file as written, with the song it resolves to on this device (None: a stream URL,
+/// Every entry of a playlist file as written (in an .m3u with the `#` lines above it, such as a stream's name), with the song it resolves to on this device (None: a stream URL,
 /// or a song that isn't here, say not copied from the PC yet). A file that isn't there has none; one that can't be
 /// read is an error, so nobody saves over it as if it were empty.
 pub fn playlist_entries(playlist_path: &Path, known_by_filename: &ByName) -> Result<Vec<(String, Option<PathBuf>)>, String> {
@@ -42,7 +42,7 @@ pub fn playlist_entries(playlist_path: &Path, known_by_filename: &ByName) -> Res
     Ok(raw_entries
         .into_iter()
         .map(|raw| {
-            let p = resolve_entry(&raw, base_dir, known_by_filename);
+            let p = resolve_entry(raw.rsplit('\n').next().unwrap_or(&raw), base_dir, known_by_filename);
             (raw, p)
         })
         .collect())
@@ -105,11 +105,16 @@ fn decode_text_lossy(bytes: &[u8]) -> String {
 }
 
 fn parse_m3u(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(ToOwned::to_owned)
-        .collect()
+    let (mut out, mut above) = (Vec::new(), String::new());
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("#EXTM3U")) {
+        above.push_str(l);
+        if l.starts_with('#') {
+            above.push('\n');
+        } else {
+            out.push(std::mem::take(&mut above));
+        }
+    }
+    out
 }
 
 fn parse_pls(text: &str) -> Vec<String> {

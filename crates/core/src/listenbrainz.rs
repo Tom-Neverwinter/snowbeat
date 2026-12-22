@@ -56,7 +56,7 @@ fn sendable(t: &Pending) -> bool {
     !clean(&t.artist).trim().is_empty() && !clean(&t.title).trim().is_empty()
 }
 
-/// Sends plays as listens.
+/// Sends plays as listens. One that ListenBrainz refuses is given up, or all later ones would wait behind it.
 pub fn submit(base: &str, token: &str, items: &[Pending]) -> Result<(), String> {
     if !items.iter().take(100).any(sendable) {
         return Ok(());
@@ -71,7 +71,15 @@ pub fn submit(base: &str, token: &str, items: &[Pending]) -> Result<(), String> 
     if status >= 400 {
         let body = res.body_mut().with_config().limit(1 << 16).read_to_string().unwrap_or_default();
         let msg = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["error"].as_str().map(String::from));
-        return Err(msg.unwrap_or(format!("HTTP {status}")));
+        let msg = msg.unwrap_or(format!("HTTP {status}"));
+        return match items {
+            _ if status != 400 => Err(msg),
+            [_] => {
+                player_decode::log(&format!("ListenBrainz refused one: {msg}"));
+                Ok(())
+            }
+            _ => items.iter().take(100).try_for_each(|t| submit(base, token, std::slice::from_ref(t))),
+        };
     }
     Ok(())
 }

@@ -126,11 +126,11 @@ pub fn list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// Two files called "01 Intro.flac" (a server's CD1 and CD2 in one list) would be copied to one: the second becomes
-/// "01 Intro (2).flac".
+/// "01 Intro (2).flac". The same for two albums of one name.
 fn number_doubles(v: &mut [Entry]) {
     let mut taken = std::collections::HashSet::new();
-    for e in v.iter_mut().filter(|e| !e.dir) {
-        let (base, ext) = e.name.rsplit_once('.').map_or((e.name.clone(), String::new()), |(b, x)| (b.to_string(), format!(".{x}")));
+    for e in v.iter_mut() {
+        let (base, ext) = e.name.rsplit_once('.').filter(|_| !e.dir).map_or((e.name.clone(), String::new()), |(b, x)| (b.to_string(), format!(".{x}")));
         let mut k = 2;
         while !taken.insert(safe_name(&e.name).to_lowercase()) {
             e.name = format!("{base} ({k}){ext}");
@@ -150,7 +150,10 @@ fn dav_list(s: &Server, url: &str) -> Result<Vec<Entry>, String> {
         let find = |name: &str| r.descendants().find(|n| n.tag_name().name() == name);
         let Some(href) = find("href").and_then(|n| n.text()) else { continue };
         let full = absolute(&url, href.trim());
-        let path = percent_decode(&full[origin(&full).len()..]);
+        let path = &full[origin(&full).len()..];
+        // on the address the user typed, whatever the server calls itself: the password goes nowhere else
+        let full = format!("{}{path}", origin(&url));
+        let path = percent_decode(path);
         if path.trim_end_matches('/') == own_path.trim_end_matches('/') {
             continue;
         }
@@ -171,7 +174,7 @@ fn xml_escape(s: &str) -> String {
 
 fn dlna_list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
     let mut out = Vec::new();
-    let mut start = 0;
+    let (mut start, mut last) = (0, String::new());
     loop {
         let soap = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Browse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><ObjectID>{}</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><Filter>*</Filter><StartingIndex>{start}</StartingIndex><RequestedCount>200</RequestedCount><SortCriteria></SortCriteria></u:Browse></s:Body></s:Envelope>"#,
@@ -187,6 +190,10 @@ fn dlna_list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
         let doc = roxmltree::Document::parse(&xml).map_err(|_| "the server's answer didn't parse".to_string())?;
         let field = |name: &str| doc.descendants().find(|n| n.tag_name().name() == name).and_then(|n| n.text()).unwrap_or("").to_string();
         let (result, returned, total) = (field("Result"), field("NumberReturned").parse::<usize>().unwrap_or(0), field("TotalMatches").parse::<usize>().unwrap_or(0));
+        // a server that sends the same page again would never end
+        if result == last && start > 0 {
+            break;
+        }
         let didl = roxmltree::Document::parse(&result).map_err(|_| "the server's folder list didn't parse".to_string())?;
         for n in didl.root_element().children().filter(|n| n.is_element()) {
             let title = n.descendants().find(|c| c.tag_name().name() == "title").and_then(|c| c.text()).unwrap_or("").trim().to_string();
@@ -204,9 +211,14 @@ fn dlna_list(s: &Server, id: &str) -> Result<Vec<Entry>, String> {
             }
         }
         start += returned;
-        if returned == 0 || start >= total {
+        // a total of 0 means the server doesn't know it
+        if returned == 0 || (total > 0 && start >= total) {
             break;
         }
+        if out.len() > 100_000 {
+            return Err("the server's folder list doesn't end".into());
+        }
+        last = result;
     }
     Ok(out)
 }
@@ -548,6 +560,10 @@ mod tests {
         let names: std::collections::HashSet<String> = v.iter().map(|e| e.name.to_lowercase()).collect();
         assert_eq!(names.len(), 4, "{names:?}");
         assert_eq!((v[0].name.as_str(), v[3].name.as_str()), ("01 Intro.flac", "02.flac"));
+        // two albums of one name are two folders
+        let mut v: Vec<Entry> = ["Vol. 1", "Vol. 1"].map(|n| Entry { name: n.into(), dir: true, id: String::new(), size: 0 }).into();
+        number_doubles(&mut v);
+        assert_eq!(v[1].name, "Vol. 1 (2)");
     }
 
     /// A Subsonic server that refuses a download says so in JSON with HTTP 200: an error, and no file.
