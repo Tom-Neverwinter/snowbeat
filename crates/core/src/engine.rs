@@ -894,9 +894,9 @@ impl Run {
         if self.crossfade_ms == 0 || self.surround_now() {
             0
         } else {
-            self.out
-                .as_ref()
-                .map_or(0, |o| ((o.rate as u64 * self.crossfade_ms as u64) / 1000) as usize * 2)
+            // at most half of a short song: one shorter than the crossfade was faded out from its first second
+            let most = self.dec.as_ref().and_then(|d| d.frames.map(|f| f * 500 / d.rate.max(1) as u64)).unwrap_or(u64::MAX);
+            self.out.as_ref().map_or(0, |o| ((o.rate as u64 * most.min(self.crossfade_ms as u64)) / 1000) as usize * 2)
         }
     }
 

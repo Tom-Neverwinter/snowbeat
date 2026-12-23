@@ -834,6 +834,27 @@ fn engine_end_marker_moves_on_early() {
     assert!(at_b < Duration::from_millis(800), "B started at the 400 ms marker, not A's 1 s end: {at_b:?}");
 }
 
+/// A crossfade longer than the song: half of it still plays before the next one comes in.
+#[test]
+#[ignore = "needs an audio output device; run with --ignored"]
+fn engine_long_crossfade_leaves_half_of_a_short_song() {
+    let dir = std::env::temp_dir().join("snowbeat-short-crossfade"); // songs of one folder don't crossfade
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("b.flac");
+    std::fs::copy(fx("b-44k.flac"), &other).unwrap();
+    let e = Engine::new();
+    e.send(Cmd::SetCrossfadeMs(4_000));
+    e.send(Cmd::Queue(vec![fx("a-44k.flac"), other], 0)); // 1 s each
+    let (mut last, t0) = (0, std::time::Instant::now());
+    while e.status().index == 0 && t0.elapsed() < Duration::from_secs(5) {
+        last = e.status().pos_ms.max(last);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(e.status().index, 1);
+    let _ = std::fs::remove_dir_all(dir);
+    assert!((400..700).contains(&last), "{last} ms");
+}
+
 /// Repeat one with markers: each time round plays from the start marker, whether the end marker or the file ends it, also
 /// with a crossfade.
 #[test]
