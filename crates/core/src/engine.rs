@@ -1181,12 +1181,14 @@ impl Run {
             }
             Cmd::Play => match self.state {
                 State::Paused => {
-                    let faded = self.resume_at.take();
-                    if let Some(ms) = faded {
+                    let resume_at = self.resume_at.take();
+                    if let Some(ms) = resume_at {
                         self.seek(ms);
+                        if self.state == State::Stopped {
+                            return; // no output to be had
+                        }
                     }
-                    // an offloaded output paused with its audio still in it: a fade would come seconds later
-                    if self.smooth_fade && faded.is_some() {
+                    if self.smooth_fade && resume_at.is_some() {
                         // the same length as the pause fade-out, at least ~16 ms
                         let rate = self.out.as_ref().map_or(48_000, |o| o.rate) as usize;
                         let frames = (rate * self.pause_fade_ms as usize / 1000).max(rate / 60);
@@ -1956,11 +1958,19 @@ impl Run {
             }
             self.dec_index = self.index;
             self.dec = Some(d);
+        } else if self.out.is_none() && self.state != State::Stopped {
+            // a pause closed the offloaded output: open it again, at the rate it had
+            let rate = self.sh.status.lock().unwrap().rate;
+            match open_out(&self.sh, rate, 2) {
+                Ok(o) => self.out = Some(o),
+                Err(e) => return self.stop(e),
+            }
         }
         self.next.clear();
         self.hold.clear();
         (self.lead_trim, self.quiet) = (false, Vec::new());
-        if self.dec.is_some() && self.out.as_ref().is_some_and(|o| o.holds > 0) {
+        // one that hasn't started yet holds nothing
+        if self.dec.is_some() && self.out.as_ref().is_some_and(|o| o.holds > 0 && !o.waiting.get()) {
             self.restart_out();
         }
         if let Some(d) = &mut self.dec
@@ -2004,7 +2014,9 @@ impl Run {
             let faded = self.smooth_fade && !offloaded && self.fade_out(self.pause_fade_ms);
             // the next song may have begun during the fade: the position is then in that one
             self.catch_up();
-            if faded {
+            // a paused offloaded output drops the seconds it holds (2 s of the song were skipped on the Pixel 9), so
+            // Play goes back to what was heard last
+            if faded || offloaded {
                 self.resume_at = Some(snapshot(&self.sh).pos_ms);
             }
             if let Some(o) = &self.out {
@@ -2012,6 +2024,9 @@ impl Run {
             }
             *self.sh.heard_at.lock().unwrap() = None;
             self.set_state(State::Paused);
+            if offloaded {
+                self.out = None; // after the state: closing takes half a second. Play opens a new one
+            }
         }
     }
 
@@ -2365,6 +2380,29 @@ fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
     Ok(Out { rate, ch: 2, holds: 0, waiting: std::cell::Cell::new(false), s: st })
 }
 
+/// The DSP takes about 2 s to let go of an offloaded output closed while it plays, and refuses the next one until then
+/// (a skip then went on without battery saver). Paused first, it lets go at once.
+#[cfg(target_os = "android")]
+impl Drop for Out {
+    fn drop(&mut self) {
+        if self.holds > 0 && !self.waiting.get() {
+            let _ = self.pause();
+        }
+    }
+}
+
+/// CLOCK_MONOTONIC, which AAudio's timestamps are in (an `Instant` doesn't give its number out).
+#[cfg(target_os = "android")]
+fn monotonic_ns() -> i64 {
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32; // timespec on 64-bit: seconds, nanoseconds
+    }
+    let mut t = [0i64; 2];
+    // SAFETY: `t` is as large as the timespec it fills (this app is 64-bit only)
+    unsafe { clock_gettime(1, &mut t) };
+    t[0] * 1_000_000_000 + t[1]
+}
+
 #[cfg(target_os = "android")]
 impl Out {
     fn play(&self) -> Result<(), ndk::audio::AudioError> {
@@ -2379,9 +2417,19 @@ impl Out {
     /// Frames of sound taken but not yet played, `sound_end` being where the last of it is (only offloaded outputs
     /// hold enough to matter). The silence they get after the last song doesn't count, or it would never end.
     fn unheard(&self, sound_end: u64) -> u64 {
-        if self.holds == 0 { 0 } else { sound_end.saturating_sub(self.s.frames_read().max(0) as u64) }
+        if self.holds == 0 { 0 } else { sound_end.saturating_sub(self.heard()) }
     }
 
+    /// Frames that have come out of the offloaded output. `frames_read` alone gains about 0.1 s on the sound at every
+    /// refill (1.7 s after half a minute on the Pixel 9: the end of the last song was cut off), so it's the hardware's
+    /// last timestamp and the time since. Never past `frames_read`: just after a pause the timestamp is an old one.
+    fn heard(&self) -> u64 {
+        use ndk::audio::{AudioStreamState, Clockid};
+        let read = self.s.frames_read().max(0);
+        let Ok(t) = self.s.timestamp(Clockid::Monotonic) else { return read as u64 };
+        let since = if self.s.state() == AudioStreamState::Started { (monotonic_ns() - t.time_nanoseconds).max(0) } else { 0 };
+        (t.frame_position + (since as i128 * self.rate as i128 / 1_000_000_000) as i64).clamp(0, read) as u64
+    }
 
     fn pause(&self) -> Result<(), ndk::audio::AudioError> {
         self.s.request_pause()
@@ -2624,14 +2672,11 @@ mod tests {
         assert_eq!(to_surround(&[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.], 6, 6).len(), 12);
     }
 
-    /// On the phone (adb): with the offloaded output, the position is what's heard (not seconds ahead), and seek
-    /// and pause act at once.
+    /// A quiet tone of `secs` seconds as a WAV on the phone.
     #[cfg(target_os = "android")]
-    #[test]
-    #[ignore]
-    fn offloaded_position_seek_and_pause() {
-        let wav = std::path::PathBuf::from("/data/local/tmp/offload-test.wav");
-        let (rate, secs) = (44_100u32, 40u32);
+    fn tone_wav(name: &str, secs: u32) -> std::path::PathBuf {
+        let wav = std::path::Path::new("/data/local/tmp").join(name);
+        let rate = 44_100u32;
         let mut f = Vec::new();
         let data = rate * secs * 4;
         f.extend_from_slice(b"RIFF");
@@ -2648,6 +2693,54 @@ mod tests {
             f.extend_from_slice(&v.to_le_bytes());
         }
         std::fs::write(&wav, f).unwrap();
+        wav
+    }
+
+    /// On the phone (adb): the last song is heard to its end, all of the seconds the offloaded output holds, and the
+    /// position keeps to the clock all the way.
+    #[cfg(target_os = "android")]
+    #[test]
+    #[ignore]
+    fn offloaded_song_is_heard_to_its_end() {
+        let wav = tone_wav("offload-end-test.wav", 30);
+        let e = Engine::new();
+        e.set_offload(true);
+        e.send(Cmd::Queue(vec![wav.clone()], 0));
+        while e.status().pos_ms == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (t0, p0) = (Instant::now(), e.status().pos_ms as i64);
+        let (mut off, mut seen) = (0i64, Instant::now());
+        loop {
+            let s = e.status();
+            if s.state == State::Stopped {
+                break;
+            }
+            let ahead = s.pos_ms as i64 - p0 - t0.elapsed().as_millis() as i64;
+            if ahead.abs() > off.abs() {
+                off = ahead;
+            }
+            if seen.elapsed() > Duration::from_secs(5) {
+                println!("at {:?}: position {ahead} ms ahead of the clock", t0.elapsed());
+                seen = Instant::now();
+            }
+            assert!(t0.elapsed() < Duration::from_secs(40), "never stops");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let heard = t0.elapsed().as_millis() as i64 + p0;
+        println!("30 s song heard for {heard} ms; position at most {off} ms off");
+        let _ = std::fs::remove_file(&wav);
+        assert!((29_900..=31_000).contains(&heard), "stops when the sound ends: {heard}");
+        assert!(off.abs() < 400, "position follows the clock: {off}");
+    }
+
+    /// On the phone (adb): with the offloaded output, the position is what's heard (not seconds ahead), and seek
+    /// and pause act at once.
+    #[cfg(target_os = "android")]
+    #[test]
+    #[ignore]
+    fn offloaded_position_seek_and_pause() {
+        let wav = tone_wav("offload-test.wav", 40);
         let e = Engine::new();
         e.set_offload(true);
         e.send(Cmd::Queue(vec![wav.clone()], 0));
@@ -2672,9 +2765,11 @@ mod tests {
         let _ = std::fs::remove_file(&wav);
         // held-but-unheard audio would read 7 s here
         assert!((3_300..=4_700).contains(&p1), "position follows what's heard: {p1}");
-        assert!((21_400..=22_600).contains(&p2), "seek: {p2}");
+        assert!((20_700..=22_100).contains(&p2), "seek (the new output takes up to a second): {p2}");
         assert!((p4 - p3).abs() < 150, "pause holds: {p3} {p4}");
-        assert!((p5 - p4 - 2_000).abs() < 600, "resumes: {p4} {p5}");
+        // further on than the time it played: what the output held was skipped
+        assert!((900..=2_100).contains(&(p5 - p4)), "resumes where it paused: {p4} {p5}");
+        assert!(e.sh.offloaded.load(Relaxed), "still offloaded after a seek and a pause");
     }
 
     /// On the phone (adb, no app needed): does Android grant an offloaded PCM stream, and how big is its buffer?
@@ -2707,22 +2802,85 @@ mod tests {
             .open_stream()
             .expect("open");
         println!("mode granted {:?}, burst {}, capacity {}, size {}, per callback {:?}", st.performance_mode(), st.frames_per_burst(), st.buffer_capacity_in_frames(), st.buffer_size_in_frames(), st.frames_per_data_callback());
+        let _ = st.set_buffer_size_in_frames(44_100 * 3); // ndk 0.9 gives the size it got as an error
         st.request_start().unwrap();
-        let show = |what: &str| println!("{what}: written {} read {} state {:?}", st.frames_written(), st.frames_read(), st.state());
-        for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(500));
+        let t0 = Instant::now();
+        // `clock`: what the time since the start would have played; `heard`: the hardware's own timestamp
+        let show = |what: &str| {
+            let heard = st.timestamp(Clockid::Monotonic).map(|t| (t.frame_position, t.time_nanoseconds));
+            println!("{what}: clock {} written {} read {} heard {heard:?} state {:?}", t0.elapsed().as_millis() * 441 / 10, st.frames_written(), st.frames_read(), st.state());
+        };
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(250));
             show("playing");
         }
-        st.request_pause().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        show("paused");
-        println!("flush {:?}", st.request_flush());
-        std::thread::sleep(Duration::from_millis(100));
-        show("flushed");
-        st.request_start().unwrap();
-        for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(500));
-            show("restarted");
+        // does what it holds survive a pause? `jump`: how much further the sound got than the time it ran
+        let at = || st.timestamp(Clockid::Monotonic).map(|t| t.frame_position).unwrap_or(-1);
+        for (run, rest) in [(300, 300), (900, 1_000), (1_500, 2_500), (2_000, 100), (2_500, 1_000)] {
+            std::thread::sleep(Duration::from_millis(run));
+            st.request_pause().unwrap();
+            std::thread::sleep(Duration::from_millis(rest));
+            let (before, held) = (at(), st.frames_written() - at());
+            st.request_start().unwrap();
+            let t = Instant::now();
+            std::thread::sleep(Duration::from_millis(400));
+            let ran = t.elapsed().as_millis() as i64 * 441 / 10;
+            println!("paused {rest} ms holding {held}: jump {} written {} read {}", at() - before - ran, st.frames_written(), st.frames_read());
+        }
+    }
+
+    /// On the phone (adb): how long after closing a playing offloaded output does Android grant the next one?
+    #[cfg(target_os = "android")]
+    #[test]
+    #[ignore]
+    fn offload_reopen_probe() {
+        use ndk::audio::*;
+        let open = || {
+            AudioStreamBuilder::new()
+                .unwrap()
+                .direction(AudioDirection::Output)
+                .channel_count(2)
+                .format(AudioFormat::PCM_Float)
+                .sample_rate(44_100)
+                .performance_mode(AudioPerformanceMode::__Unknown(13))
+                .usage(AudioUsage::Media)
+                .content_type(AudioContentType::Music)
+                .data_callback(Box::new(|_, data, frames| {
+                    unsafe { std::slice::from_raw_parts_mut(data.cast::<f32>(), frames.max(0) as usize * 2) }.fill(0.0);
+                    AudioCallbackResult::Continue
+                }))
+                .open_stream()
+                .ok()
+                .filter(|s| s.performance_mode() == AudioPerformanceMode::__Unknown(13))
+        };
+        for how in ["close", "pause, close", "pause, flush, close", "stop, close", "close"] {
+            let Some(st) = open() else { println!("{how}: no output to begin with"); std::thread::sleep(Duration::from_secs(3)); continue };
+            let _ = st.set_buffer_size_in_frames(44_100 * 3);
+            st.request_start().unwrap();
+            std::thread::sleep(Duration::from_millis(2_000));
+            let t = Instant::now();
+            if how.starts_with("pause") {
+                let _ = st.request_pause();
+            }
+            if how.contains("flush") {
+                std::thread::sleep(Duration::from_millis(30));
+                println!("flush from {:?}: {:?}", st.state(), st.request_flush());
+            }
+            if how.starts_with("stop") {
+                let _ = st.request_stop();
+            }
+            drop(st);
+            let closed = t.elapsed();
+            let mut tries = 1;
+            while t.elapsed() < Duration::from_secs(6) {
+                if open().is_some() {
+                    break;
+                }
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            println!("{how}: closed after {closed:?}, next granted after {:?} ({tries} tries)", t.elapsed());
+            std::thread::sleep(Duration::from_millis(300));
         }
     }
 
