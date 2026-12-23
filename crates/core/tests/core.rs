@@ -2749,15 +2749,16 @@ fn mp3_and_aac_line_up_with_the_original() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 5.1 AAC (which starts with the centre) is mixed down right: each speaker on its own side, the centre on both.
+/// 5.1 AAC (which starts with the centre) is mixed down right: each speaker on its own side, the centre and the bass on
+/// both. Played as surround, each speaker comes alone in its own channel.
 #[test]
 fn aac_surround_keeps_its_sides() {
     use chelys_aac::{Config, Encoder, Rate};
     let path = std::env::temp_dir().join(format!("player-aac51-{}.aac", std::process::id()));
-    // C L R Ls Rs: which of left and right should carry it
-    for (from, left, right) in [(0, true, true), (1, true, false), (2, false, true), (3, true, false), (4, false, true)] {
+    // C L R Ls Rs LFE: which of left and right should carry it, and its place in a WAV file's order
+    for (from, left, right, place) in [(0, true, true, 2), (1, true, false, 0), (2, false, true, 1), (3, true, false, 4), (4, false, true, 5), (5, true, true, 3)] {
         let mut enc = Encoder::new(Config::new(48_000, 6, Rate::Constant { bits_per_second: 384_000 })).unwrap();
-        let pcm: Vec<f32> = (0..48_000).flat_map(|i| std::array::from_fn::<f32, 6, _>(|c| if c == from { (i as f32 * 0.06).sin() * 0.5 } else { 0.0 })).collect();
+        let pcm: Vec<f32> = (0..48_000).flat_map(|i| std::array::from_fn::<f32, 6, _>(|c| if c == from { (i as f32 * if from == 5 { 0.008 } else { 0.06 }).sin() * 0.5 } else { 0.0 })).collect();
         let mut aac = Vec::new();
         enc.encode_interleaved(&pcm, &mut aac).unwrap();
         enc.finish(&mut aac);
@@ -2770,6 +2771,14 @@ fn aac_surround_keeps_its_sides() {
             }
         }
         assert_eq!((l > 0.05, r > 0.05), (left, right), "channel {from}: left {l}, right {r}");
+        let mut d = player_core::decode::Decoder::open(&path).unwrap();
+        d.native = true;
+        assert_eq!((d.channels, d.native_channels()), (6, 6));
+        let mut peak = [0f32; 6];
+        while let Some(b) = d.next() {
+            b.iter().enumerate().for_each(|(i, x)| peak[i % 6] = peak[i % 6].max(x.abs()));
+        }
+        assert_eq!(peak.map(|p| p > 0.05), std::array::from_fn(|c| c == place), "channel {from}: {peak:?}");
     }
     let _ = std::fs::remove_file(path);
 }

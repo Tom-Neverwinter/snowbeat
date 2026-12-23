@@ -41,8 +41,9 @@ pub fn open(path: &Path) -> Result<OpenedCustom, String> {
             && !s.is_empty()
         {
             let (rate, per) = (s.sample_rate(), s.len() / s.channels().max(1));
+            let ch = wav_order(&s, &mut Vec::new());
             let frames = Some(offsets.len() as u64 * per as u64);
-            let dec = AdtsDec { src, offsets, next: 0, dec: None, per, skip: 0, rate };
+            let dec = AdtsDec { src, offsets, next: 0, dec: None, per, skip: 0, rate, ch };
             return Ok(OpenedCustom { dec: Box::new(dec), rate, frames, tags });
         }
     }
@@ -144,10 +145,13 @@ struct AdtsDec {
     per: usize,
     skip: usize,
     rate: u32,
+    /// Channels, as [`wav_order`] gives them.
+    ch: usize,
 }
 
-impl FormatDecoder for AdtsDec {
-    fn next_stereo(&mut self) -> Option<Vec<f32>> {
+impl AdtsDec {
+    /// The next block with all its channels, in WAV order, and how many those are.
+    fn next_block(&mut self) -> Option<(Vec<f32>, usize)> {
         loop {
             let &o = self.offsets.get(self.next)?;
             self.next += 1;
@@ -161,13 +165,33 @@ impl FormatDecoder for AdtsDec {
             }
             let mut x = Vec::new();
             let ch = wav_order(&s, &mut x);
-            let mut out = downmix_to_stereo(&x, ch);
-            let drop = (std::mem::take(&mut self.skip) * 2).min(out.len());
-            out.drain(..drop);
-            if !out.is_empty() {
-                return Some(out);
+            x.drain(..(std::mem::take(&mut self.skip) * ch).min(x.len()));
+            if !x.is_empty() {
+                return Some((x, ch));
             }
         }
+    }
+}
+
+impl FormatDecoder for AdtsDec {
+    fn next_stereo(&mut self) -> Option<Vec<f32>> {
+        self.next_block().map(|(x, ch)| downmix_to_stereo(&x, ch))
+    }
+
+    fn next_native(&mut self) -> Option<Vec<f32>> {
+        loop {
+            let (x, ch) = self.next_block()?;
+            // the output was set up for the first block's channels: a stray block with others would play as noise
+            match self.native_channels() as usize {
+                2 => return Some(downmix_to_stereo(&x, ch)),
+                n if n == ch => return Some(x),
+                _ => continue,
+            }
+        }
+    }
+
+    fn channels(&self) -> u16 {
+        self.ch as u16
     }
 
     fn seek_ms(&mut self, ms: u64) -> Result<(), String> {

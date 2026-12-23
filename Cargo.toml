@@ -21,5 +21,8 @@ winit = { path = "vendor/winit" }
 chelys-mp3 = { path = "vendor/chelys-mp3" }
 # symphonia-format-isomp4 0.5.5 that doesn't reserve gigabytes on a broken file's say-so (see "Snowbeat patch")
 symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }
-# symphonia-bundle-mp3 0.5.5 with quicker transforms and the very same output (see "Snowbeat patch")
+# symphonia-bundle-mp3 0.5.5 with quicker transforms and the very same output, but for a fix to mixed blocks (see
+# "Snowbeat patch")
 symphonia-bundle-mp3 = { path = "vendor/symphonia-bundle-mp3" }
+# aac-decoder 0.0.3 with quicker transforms and the very same output in every channel (see "Snowbeat patch")
+aac-decoder = { path = "vendor/aac-decoder" }

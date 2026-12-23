@@ -1,0 +1,13 @@
+[package]
+name = "aac-decoder"
+version = "0.0.3"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Decoder of AAC-LC, HE-AAC and HE-AAC v2 audio to 32-bit float PCM"
+repository = "https://github.com/StayBlue/aac-decoder"
+
+[dependencies]
+
+[features]
+unstable = []

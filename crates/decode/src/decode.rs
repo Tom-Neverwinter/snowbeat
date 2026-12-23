@@ -1108,7 +1108,7 @@ impl Decoder {
     pub fn native_channels(&self) -> u16 {
         match &self.inner {
             Inner::Custom(c) => c.native_channels(),
-            _ => self.channels,
+            _ => self.channels.max(2),
         }
     }
 
@@ -1379,7 +1379,7 @@ fn opus_surround_is_put_in_wav_order() {
 }
 
 /// What decoding costs, in ns per frame of output, and a fingerprint of the exact samples: a quicker decoder has to give
-/// the same one. Decodes every song in the folder `SONGS` (`--ignored --nocapture`; on the phone, `taskset 1` for a small
+/// the same one, in every channel of a surround song. Decodes every song in the folder `SONGS` (`--ignored --nocapture`; on the phone, `taskset 1` for a small
 /// core). Fingerprints only compare on the same kind of machine.
 #[cfg(test)]
 #[test]
@@ -1392,13 +1392,14 @@ fn decode_cost() {
         let (mut best, mut print, mut frames) = (f64::MAX, 0, 0);
         for _ in 0..3 {
             let mut d = Decoder::open(&song).unwrap();
+            d.native = true;
             (print, frames) = (0xcbf2_9ce4_8422_2325u64, 0);
             let mut spent = std::time::Duration::ZERO;
             loop {
                 let t = std::time::Instant::now();
                 let Some(pcm) = d.next() else { break };
                 spent += t.elapsed();
-                frames += pcm.len() / 2;
+                frames += pcm.len() / d.native_channels() as usize;
                 print = pcm.iter().fold(print, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
             }
             best = best.min(spent.as_nanos() as f64 / frames.max(1) as f64);
