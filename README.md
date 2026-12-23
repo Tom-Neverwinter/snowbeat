@@ -15,17 +15,23 @@ There are no ads, accounts or cloud library. Nothing leaves the phone unless you
 
 ## What it does
 
-- **Plays:** MP3, FLAC, Ogg Vorbis, Opus, AAC/M4A, M4B audiobooks (with chapters), WAV/RF64/BWF, AIFF, CAF, DSD (DSF/DFF), TTA, and CUE sheets.
+- **Plays:**
+  - MP3, AAC/M4A (HE-AAC too), Ogg Vorbis, Opus, WMA, and M4B audiobooks with chapters
+  - lossless: FLAC, ALAC, WAV/RF64/BWF, AIFF, CAF, APE, WavPack, TTA and DSD (DSF/DFF)
+  - tracker modules (MOD, XM, S3M, IT), MIDI with a SoundFont, and game music (PSF, SPC, NSF, GBS, VGM)
+  - CUE sheets, M3U/PLS/XSPF playlists and internet radio
 - **Playback:**
   - gapless playback, with crossfades you can shape
   - ReplayGain
-  - a speed you can set per song
+  - a speed you can set per song, and start and end markers that hold on repeat
+  - a battery saver output (Android 16), where the audio chip plays several seconds at a time while the processor sleeps
   - its own high-quality resampler
 - **Sound:**
   - 10-band EQ or your own band layout, with presets and per-song, per-folder or per-device EQ
   - AutoEQ headphone correction
   - a compressor for road noise
   - reverb, crossfeed and a limiter
+  - bit-perfect output to USB DACs, and 5.1/7.1 output in the Windows build
 - **Library:**
   - tags, folders, artists, albums, genres and years
   - smart playlists
@@ -40,7 +46,23 @@ There are no ads, accounts or cloud library. Nothing leaves the phone unless you
   - landscape layout
   - multi-select in lists
   - home-screen widgets and a quick-settings tile
-- **Last.fm (optional):** scrobbling that queues while you're offline, love on 👍, and holiday tags.
+- **Optional, off until you set them up:**
+  - Last.fm and ListenBrainz scrobbling that queues while you're offline
+  - Kodi and Home Assistant
+  - sharing your music folder on the home network (WebDAV, DLNA), and copying from other shares
+
+## Sound quality
+
+With no effects on, a song reaches the output unchanged: the limiter only touches what is over full scale. `tools/spectrum_test.py` measures this through the app's own code on a PC:
+
+| What | Result |
+|---|---|
+| Response, 20 Hz to 20 kHz | within 0.0001 dB, at 44.1 to 192 kHz |
+| Noise and distortion of a full-scale tone | below -150 dB |
+| Equalizer | within 0.0001 dB of its formulas |
+| MP3, AAC, Vorbis, Opus, FLAC and ALAC test files | match FFmpeg to -118 dB or better |
+
+These are the numbers inside the app; your phone, headphones and Bluetooth add their own.
 
 The full checklist, with what's done and what's planned, is in [`docs/features.md`](docs/features.md). Each open line has a matching [issue](../../issues).
 
@@ -81,6 +103,8 @@ Tests:
 ```sh
 cargo test --workspace
 cargo test -p player-core --test core -- --ignored --test-threads=1   # plays real audio through the output device
+python tools/spectrum_test.py   # frequency response, distortion and codecs (needs ffmpeg and numpy)
+python tools/phone_test.py      # power, wake-ups and memory on a connected phone
 ```
 
 ## Layout
@@ -93,6 +117,8 @@ cargo test -p player-core --test core -- --ignored --test-threads=1   # plays re
 | `crates/ui` | the egui screen, shared by the phone and the desktop runner |
 | `crates/android` | the JNI bridge |
 | `android/` | the Java host (activity, playback service, widgets, tile), resources and the build script |
+| `tools/` | the measuring scripts: sound on a PC, power and memory on a phone |
+| `vendor/` | libraries with our own changes, marked "Snowbeat patch" |
 | `docs/` | the feature checklist and research notes |
 
 ### Shared with dsd-rst
