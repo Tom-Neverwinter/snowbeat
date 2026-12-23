@@ -32,7 +32,7 @@ pub struct MpaReader {
     metadata: MetadataLog,
     options: FormatOptions,
     first_packet_pos: u64,
-    next_packet_ts: u64,
+    next_packet: Clock,
 }
 
 impl QueryDescriptor for MpaReader {
@@ -130,6 +130,11 @@ impl FormatReader for MpaReader {
                 else {
                     params.with_n_frames(num_frames);
                 }
+                // Snowbeat patch: the tag of a joined file is its first part's
+                let start = source.pos() - packet.len() as u64;
+                if let Some(all) = joined_len(&mut source, start, info_tag.num_bytes, num_frames)? {
+                    params.with_n_frames(all.saturating_sub(u64::from(delay))).with_padding(0);
+                }
             }
         }
         else if let Some(vbri_tag) = try_read_vbri_tag(&packet, &header) {
@@ -164,7 +169,7 @@ impl FormatReader for MpaReader {
             metadata: Default::default(),
             options: *options,
             first_packet_pos,
-            next_packet_ts: 0,
+            next_packet: Clock::new(header.sample_rate),
         })
     }
 
@@ -193,10 +198,8 @@ impl FormatReader for MpaReader {
         };
 
         // Each frame contains 1 or 2 granules with each granule being exactly 576 samples long.
-        let ts = self.next_packet_ts;
-        let duration = header.duration();
-
-        self.next_packet_ts += duration;
+        let ts = self.next_packet.ts();
+        let duration = self.next_packet.add(&header);
 
         let mut packet = Packet::new_from_boxed_slice(0, ts, duration, packet.into_boxed_slice());
 
@@ -259,7 +262,7 @@ impl FormatReader for MpaReader {
         // error, it is not possible to seek to it.
         let is_seekable = self.reader.is_seekable();
 
-        if !is_seekable && required_ts < self.next_packet_ts {
+        if !is_seekable && required_ts < self.next_packet.ts() {
             return seek_error(SeekErrorKind::ForwardOnly);
         }
 
@@ -295,16 +298,17 @@ impl FormatReader for MpaReader {
             // Position of the frame header.
             let pos = self.reader.pos() - std::mem::size_of::<u32>() as u64;
 
-            // Calculate the duration of the frame.
-            let duration = header.duration();
+            // When the frame ends.
+            let mut after = self.next_packet;
+            after.add(&header);
 
             // Add the frame to the frame ring.
-            frames[n_parsed & REF_FRAMES_MASK] = FramePos { pos, ts: self.next_packet_ts };
+            frames[n_parsed & REF_FRAMES_MASK] = FramePos { pos, at: self.next_packet };
             n_parsed += 1;
 
             // If the next frame's timestamp would exceed the desired timestamp, rewind back to the
             // start of this frame and end the search.
-            if self.next_packet_ts + duration > required_ts {
+            if after.ts() > required_ts {
                 // The main_data_begin offset is a negative offset from the frame's header to where
                 // its main data begins. Therefore, for a decoder to properly decode this frame, the
                 // reader must provide previous (reference) frames up-to and including the frame
@@ -313,8 +317,8 @@ impl FormatReader for MpaReader {
 
                 debug!(
                     "found frame with ts={} ({}) @ pos={} with main_data_begin={}",
-                    self.next_packet_ts.saturating_sub(delay),
-                    self.next_packet_ts,
+                    self.next_packet.ts().saturating_sub(delay),
+                    self.next_packet.ts(),
                     pos,
                     main_data_begin
                 );
@@ -343,15 +347,15 @@ impl FormatReader for MpaReader {
                     debug!(
                         "will seek -{} frame(s) to ts={} ({}) @ pos={} (-{} bytes)",
                         n_ref_frames,
-                        ref_frame.ts.saturating_sub(delay),
-                        ref_frame.ts,
+                        ref_frame.at.ts().saturating_sub(delay),
+                        ref_frame.at.ts(),
                         ref_frame.pos,
                         pos - ref_frame.pos
                     );
                 }
 
                 // Do the actual seek to the reference frame.
-                self.next_packet_ts = ref_frame.ts;
+                self.next_packet = ref_frame.at;
                 self.reader.seek_buffered(ref_frame.pos);
 
                 break;
@@ -361,16 +365,16 @@ impl FormatReader for MpaReader {
             self.reader.ignore_bytes(header.frame_size as u64)?;
 
             // Increment the timestamp for the next packet.
-            self.next_packet_ts += duration;
+            self.next_packet = after;
         }
 
-        let actual_ts = self.next_packet_ts.saturating_sub(delay);
+        let actual_ts = self.next_packet.ts().saturating_sub(delay);
 
         debug!(
             "seeked to ts={} ({}) (delta={})",
             actual_ts,
-            self.next_packet_ts,
-            self.next_packet_ts as i64 - required_ts as i64,
+            self.next_packet.ts(),
+            self.next_packet.ts() as i64 - required_ts as i64,
         );
 
         Ok(SeekedTo { track_id: 0, required_ts: required_ts - delay, actual_ts })
@@ -434,7 +438,7 @@ impl MpaReader {
         // guarantee, but usually the case), round the timestamp to a multiple of a packet duration.
         let packet_dur = header.duration();
 
-        self.next_packet_ts = (ts / packet_dur) * packet_dur;
+        self.next_packet.start_at((ts / packet_dur) * packet_dur);
 
         Ok(())
     }
@@ -442,7 +446,7 @@ impl MpaReader {
     /// Seeks the media source stream back to the start of the first packet if the required
     /// timestamp is in the past.
     fn preseek_accurate(&mut self, required_ts: u64) -> Result<()> {
-        if required_ts < self.next_packet_ts {
+        if required_ts < self.next_packet.ts() {
             let seeked_pos = self.reader.seek(SeekFrom::Start(self.first_packet_pos))?;
 
             // Since the elementary stream has no timestamp information, the position seeked
@@ -452,7 +456,7 @@ impl MpaReader {
             }
 
             // Successfuly seeked to the start of the stream, reset the next packet timestamp.
-            self.next_packet_ts = 0;
+            self.next_packet.start_at(0);
         }
 
         Ok(())
@@ -534,8 +538,98 @@ fn is_frame_header_similar(header: &FrameHeader, sync: u32) -> bool {
 
 #[derive(Default)]
 struct FramePos {
-    ts: u64,
+    at: Clock,
     pos: u64,
+}
+
+/// Snowbeat patch: timestamps count samples at the file's first rate, so that they stay right in a joined file whose
+/// later parts have another.
+#[derive(Clone, Copy, Default)]
+struct Clock {
+    first: u32,
+    /// The rate now, since when, and the samples since then.
+    rate: u32,
+    base: u64,
+    samples: u64,
+}
+
+impl Clock {
+    fn new(rate: u32) -> Self {
+        Clock { first: rate, rate, base: 0, samples: 0 }
+    }
+
+    fn ts(&self) -> u64 {
+        if self.rate == self.first {
+            return self.base + self.samples;
+        }
+        self.base + self.samples * u64::from(self.first) / u64::from(self.rate.max(1))
+    }
+
+    /// Goes on by a frame; returns how long it is.
+    fn add(&mut self, header: &FrameHeader) -> u64 {
+        let before = self.ts();
+        if header.sample_rate != self.rate {
+            (self.base, self.samples, self.rate) = (before, 0, header.sample_rate);
+        }
+        self.samples += header.duration();
+        self.ts() - before
+    }
+
+    fn start_at(&mut self, ts: u64) {
+        *self = Clock { base: ts, ..Clock::new(self.first) };
+    }
+}
+
+/// Snowbeat patch: how long a file is in samples at its first rate, if more music follows the `num_bytes` from `start`
+/// that its tag speaks of. Such a file was cut off after its first part. The source stays where it was.
+/// shortcut: a tag without `num_bytes` isn't checked; count every such file's frames if one turns up joined.
+fn joined_len(source: &mut MediaSourceStream, start: u64, num_bytes: Option<u32>, num_frames: u64) -> Result<Option<u64>> {
+    let (Some(num_bytes), Some(len), true) = (num_bytes, source.byte_len(), source.is_seekable()) else { return Ok(None) };
+    let end = start + u64::from(num_bytes);
+    if num_bytes == 0 || end + 8192 > len {
+        return Ok(None);
+    }
+    let first_packet_pos = source.pos();
+    let found = music_at(source, end).unwrap_or(false);
+    source.seek(SeekFrom::Start(first_packet_pos))?;
+    if !found {
+        return Ok(None);
+    }
+    let mut clock = Clock::default();
+    while let Ok(word) = header::sync_frame(source) {
+        let Ok(header) = header::parse_frame_header(word) else { continue };
+        if clock.first == 0 {
+            clock = Clock::new(header.sample_rate);
+        }
+        if source.ignore_bytes(header.frame_size as u64).is_err() {
+            break;
+        }
+        clock.add(&header);
+    }
+    source.seek(SeekFrom::Start(first_packet_pos))?;
+    // a tag that's only wrong about the bytes keeps its word on the length
+    Ok(Some(clock.ts()).filter(|&all| all > num_frames + 4 * 1152))
+}
+
+/// Whether MPEG frames start at `pos`, or right after the tags there (the end of one file and the head of the next).
+fn music_at(source: &mut MediaSourceStream, mut pos: u64) -> Result<bool> {
+    loop {
+        source.seek(SeekFrom::Start(pos))?;
+        let mut head = [0u8; 10];
+        source.read_buf_exact(&mut head)?;
+        if head.starts_with(b"TAG") {
+            pos += 128;
+        }
+        else if head.starts_with(b"ID3") {
+            pos += 10 + head[6..].iter().fold(0, |n, b| n << 7 | u64::from(b & 0x7f));
+        }
+        else {
+            break;
+        }
+    }
+    source.seek(SeekFrom::Start(pos))?;
+    let (_, packet) = read_mpeg_frame_strict(source)?;
+    Ok(source.pos() - packet.len() as u64 <= pos + 4096)
 }
 
 /// Reads the main_data_begin field from the side information of a MPEG audio frame.

@@ -11,6 +11,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use opus_pure::{CafOpusReader, MAX_PACKET_SAMPLES, OggOpusReader, OpusDecoder, OpusMSDecoder, Trim};
+use crate::joined::ToRate;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error;
@@ -340,6 +341,8 @@ struct AacState {
     gapless_lead: usize,
     /// How to make a fresh decoder (after a seek): the AudioSpecificConfig, else rate and channels.
     config: (Option<Box<[u8]>>, u32, u8),
+    /// The last block's rate: a stream can turn HE-AAC, twice the rate, partway.
+    rate: u32,
     /// The last block, interleaved (the first one is decoded while opening, to learn the rate).
     block: Vec<f32>,
     ch: usize,
@@ -365,6 +368,8 @@ pub struct Decoder {
     pub tags: Tags,
     /// Frames still to drop after a seek (or initial `iTunSMPB` encoder delay).
     skip: usize,
+    /// For the parts of a joined file that aren't at `rate`.
+    conv: ToRate,
     /// Remaining valid frames before `iTunSMPB` end-padding begins (`None` when not capped by `iTunSMPB`).
     remaining_valid: Option<u64>,
     /// The library's notes on this song's volume, looked up from [`GAIN_NOTES`] when it opens.
@@ -658,6 +663,7 @@ impl Decoder {
             frames: c.frames,
             tags: c.tags,
             skip: 0,
+            conv: ToRate::default(),
             remaining_valid: None,
             gain_note: GainNote::default(),
             native: false,
@@ -698,6 +704,7 @@ impl Decoder {
                 frames: c.frames,
                 tags: c.tags,
                 skip: 0,
+                conv: ToRate::default(),
                 remaining_valid: None,
                 gain_note: GainNote::default(),
                 native: false,
@@ -854,7 +861,7 @@ impl Decoder {
             buf: None,
             gapless_lead,
         };
-        Ok(Decoder { inner, rate, channels: cp.channels.map_or(0, |c| c.count() as u16), frames, tags, skip: gapless_lead, remaining_valid, gain_note: GainNote::default(), native: false, cue: None, cue_left: None })
+        Ok(Decoder { inner, rate, channels: cp.channels.map_or(0, |c| c.count() as u16), frames, tags, skip: gapless_lead, conv: ToRate::default(), remaining_valid, gain_note: GainNote::default(), native: false, cue: None, cue_left: None })
     }
 
     /// AAC through aac-decoder. The first block is decoded now: HE-AAC sounds at twice the rate the container gives.
@@ -900,7 +907,7 @@ impl Decoder {
             _ => frames,
         };
         let remaining_valid = tags.gapless_valid;
-        let st = AacState { fmt, dec, track, tb: cp.time_base, gapless_lead, config, block, ch, first: true };
+        let st = AacState { fmt, dec, track, tb: cp.time_base, gapless_lead, config, rate, block, ch, first: true };
         Ok(Decoder {
             inner: Inner::Aac(Box::new(st)),
             rate,
@@ -908,6 +915,7 @@ impl Decoder {
             frames,
             tags,
             skip: gapless_lead,
+            conv: ToRate::default(),
             remaining_valid,
             gain_note: GainNote::default(),
             native: false,
@@ -944,7 +952,7 @@ impl Decoder {
         let trim = Trim::new(head, OPUS_RATE, ch).map_err(err)?;
         let frames = probe_ogg_opus_final_granule(path).map(|gp| gp.saturating_sub(pre_skip));
         let inner = Inner::Opus(Box::new(OpusState { r, dec, trim, ch, block: vec![0.0; MAX_PACKET_SAMPLES * ch] }));
-        Ok(Decoder { inner, rate: OPUS_RATE as u32, channels: ch as u16, frames, tags, skip: 0, remaining_valid: None, gain_note: GainNote::default(), native: false, cue: None, cue_left: None })
+        Ok(Decoder { inner, rate: OPUS_RATE as u32, channels: ch as u16, frames, tags, skip: 0, conv: ToRate::default(), remaining_valid: None, gain_note: GainNote::default(), native: false, cue: None, cue_left: None })
     }
 
     fn open_caf_opus(path: &Path) -> Result<Self, String> {
@@ -971,6 +979,7 @@ impl Decoder {
             frames,
             tags: Tags::default(),
             skip: 0,
+            conv: ToRate::default(),
             remaining_valid: None,
             gain_note: GainNote::default(),
             native: false,
@@ -1020,12 +1029,13 @@ impl Decoder {
         }
         let mut damaged = 0;
         loop {
-            let (x, ch): (&[f32], usize) = match &mut self.inner {
+            let (x, ch, rate): (&[f32], usize, u32) = match &mut self.inner {
                 Inner::Sym { fmt, dec, track, buf, .. } => {
                     let pkt = fmt.next_packet().ok()?;
                     if pkt.track_id() != *track {
                         continue;
                     }
+                    let mp3 = dec.codec_params().codec == symphonia::core::codecs::CODEC_TYPE_MP3;
                     let a = match dec.decode(&pkt) {
                         Ok(a) => a,
                         // a corrupt packet: skip it, as every player does
@@ -1037,8 +1047,13 @@ impl Decoder {
                     }
                     let spec = *a.spec();
                     let ch = spec.channels.count();
+                    // a joined MP3 can change its rate partway
+                    let rate = if mp3 { spec.rate } else { self.rate };
                     // most songs: stereo floats, put together right here, in one go
-                    if let (AudioBufferRef::F32(a), 2) = (&a, ch) {
+                    if let (AudioBufferRef::F32(a), 2) = (&a, ch)
+                        && rate == self.rate
+                        && !self.conv.active()
+                    {
                         let Some(keep) = kept(&mut self.skip, &mut self.remaining_valid, a.frames()) else { continue };
                         return (!keep.is_empty()).then(|| interleave(&a.chan(0)[keep.clone()], &a.chan(1)[keep]));
                     }
@@ -1047,7 +1062,7 @@ impl Decoder {
                     }
                     let b = buf.as_mut().unwrap();
                     b.copy_interleaved_ref(a);
-                    (b.samples(), ch)
+                    (b.samples(), ch, rate)
                 }
                 Inner::Opus(st) => {
                     let OpusState { r, dec, trim, ch, block } = &mut **st;
@@ -1065,7 +1080,7 @@ impl Decoder {
                     }
                     let Ok(n) = dec.decode(&pkt.data, block) else { continue };
                     let k = &block[trim.keep_range(&pkt, n * *ch)];
-                    (k, *ch)
+                    (k, *ch, self.rate)
                 }
                 Inner::CafOpus(st) => {
                     let CafOpusState { r, dec, trim, ch, block } = &mut **st;
@@ -1075,10 +1090,10 @@ impl Decoder {
                     }
                     let Ok(n) = dec.decode(&pkt.data, MAX_PACKET_SAMPLES, block) else { continue };
                     let k = &block[trim.keep_range(&pkt, n * *ch)];
-                    (k, *ch)
+                    (k, *ch, self.rate)
                 }
                 Inner::Aac(st) => {
-                    let AacState { fmt, dec, track, block, ch, first, .. } = &mut **st;
+                    let AacState { fmt, dec, track, block, ch, first, rate, .. } = &mut **st;
                     if !std::mem::take(first) {
                         let pkt = fmt.next_packet().ok()?;
                         if pkt.track_id() != *track {
@@ -1086,15 +1101,28 @@ impl Decoder {
                         }
                         match dec.decode(pkt.buf()) {
                             Ok(s) if s.is_empty() => continue,
-                            Ok(s) => *ch = crate::adts::wav_order(&s, block),
+                            Ok(s) => (*ch, *rate) = (crate::adts::wav_order(&s, block), s.sample_rate()),
                             // a corrupt packet is silent, as long as the one before: left out, the rest would come too early
                             Err(_) => block.fill(0.0),
                         }
                     }
-                    (&block[..], *ch)
+                    (&block[..], *ch, *rate)
                 }
                 Inner::Custom(_) => unreachable!(),
             };
+            if rate != self.rate || self.conv.active() {
+                let out_ch = if self.native { self.channels.max(2) as usize } else { 2 };
+                let x = match out_ch {
+                    2 => downmix_to_stereo(x, ch),
+                    n if n == ch => x.to_vec(),
+                    n => vec![0.0; x.len() / ch * n], // set up for the first part's channels
+                };
+                let mut x = self.conv.convert(&x, out_ch, rate, self.rate);
+                let Some(keep) = kept(&mut self.skip, &mut self.remaining_valid, x.len() / out_ch) else { continue };
+                x.truncate(keep.end * out_ch);
+                x.drain(..keep.start * out_ch);
+                return (!x.is_empty()).then_some(x);
+            }
             let Some(keep) = kept(&mut self.skip, &mut self.remaining_valid, x.len() / ch) else { continue };
             if keep.is_empty() {
                 return None;
@@ -1121,6 +1149,7 @@ impl Decoder {
     }
 
     fn seek_file(&mut self, ms: u64) -> Result<(), String> {
+        self.conv = ToRate::default();
         match &mut self.inner {
             Inner::Sym { fmt, dec, track, tb, gapless_lead, .. } => {
                 let lead_ms = (*gapless_lead as u64 * 1000) / self.rate.max(1) as u64;

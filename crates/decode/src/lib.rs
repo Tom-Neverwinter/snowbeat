@@ -5,6 +5,7 @@
 //! of C code (dsd-rst builds pure Rust only).
 
 #[cfg(feature = "ac3")]
+mod joined;
 pub mod ac3;
 pub mod adts;
 pub mod apewv;

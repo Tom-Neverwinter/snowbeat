@@ -41,7 +41,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Resume position**: remember the queue and position after a restart *(PA, BP)*
 - [x] ✅ **Per-track resume** for long tracks (audiobooks, mixes) *(PA "Store/Restore Per Track Progress")*
 - [x] ✅ **Bookmarks** inside a track *(BP)*
-- [x] ✅ **A–B loop / start and end markers** *(BP)*
+- [x] ✅ **A–B loop / start and end markers** *(BP)*: a song on repeat keeps both markers
 - [x] ✅ **Playback speed and pitch control** *(BP)*
 - [x] ✅ **Repeat**: off / all / one *(PA, BP)*
 - [x] ✅ **Shuffle modes**: songs, albums, songs within a category, no-reshuffle *(PA, BP)*
@@ -272,7 +272,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Inbox for newly added files** (MusicBee style) *(Research)*
 - [x] ✅ **Typo-tolerant search and search inside lyrics** *(Research)*
 - [x] ✅ **Embedded chapters** (M4B/MP3 CHAP) *(Research)*
-- [x] ✅ **Yearly listening recap** *(Research)* · UI
+- [x] ✅ **Yearly listening recap** *(Research)* · UI: worked out in the background
 - [x] ✅ **Vocal reduction** *(Research)*
 - [x] ✅ **Check that Gemini doesn't take over Bluetooth media buttons** (fixed in Poweramp build-1020) *(Research)* — checked on the Pixel: Snowbeat keeps the media buttons after Gemini opens
 

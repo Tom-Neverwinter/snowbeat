@@ -15,6 +15,9 @@ pub struct StereoResampler {
     buf: Vec<[f32; 2]>,
     /// `PHASES + 1` rows of `2 * half` coefficients.
     table: Vec<f32>,
+    /// Frames taken in and given out so far.
+    fed: u64,
+    given: u64,
 }
 
 const PHASES: usize = 512;
@@ -51,7 +54,7 @@ impl StereoResampler {
             // unity gain at DC for every phase
             row.iter_mut().for_each(|c| *c = (*c as f64 / sum) as f32);
         }
-        Self { src_rate, dst_rate, half, pos: (half - 1) as f64, buf: vec![[0.0; 2]; half - 1], table }
+        Self { src_rate, dst_rate, half, pos: (half - 1) as f64, buf: vec![[0.0; 2]; half - 1], table, fed: 0, given: 0 }
     }
 
     pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
@@ -59,6 +62,7 @@ impl StereoResampler {
             return input.to_vec();
         }
         self.buf.extend(input.as_chunks::<2>().0.iter().copied());
+        self.fed += input.len() as u64 / 2;
         let (half, taps) = (self.half, self.half * 2);
         let step = self.src_rate as f64 / self.dst_rate as f64;
         let mut out = Vec::with_capacity(((input.len() / 2) as f64 / step) as usize * 2 + 4);
@@ -76,6 +80,15 @@ impl StereoResampler {
         let drop = (self.pos as usize).saturating_sub(half - 1).min(self.buf.len());
         self.buf.drain(..drop);
         self.pos -= drop as f64;
+        self.given += out.len() as u64 / 2;
+        out
+    }
+
+    /// What it still holds, at the end of a stream: with it, as long as what went in.
+    pub fn finish(&mut self) -> Vec<f32> {
+        let left = (self.fed * self.dst_rate as u64).div_ceil(self.src_rate as u64).saturating_sub(self.given);
+        let mut out = self.process(&vec![0.0; (self.half + 1) * 2]);
+        out.resize(left as usize * 2, 0.0);
         out
     }
 }
@@ -118,9 +131,7 @@ pub fn resample_stereo(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32
     let half = 96 * (src_rate as usize).div_ceil(dst_rate.max(1) as usize).clamp(1, 16);
     let mut rs = StereoResampler::with_half(src_rate, dst_rate, half, 0.965);
     let mut out = rs.process(samples);
-    out.extend(rs.process(&vec![0.0; (half + 1) * 2])); // what the filter still holds
-    let frames = ((samples.len() / 2) as u64 * dst_rate as u64).div_ceil(src_rate as u64) as usize;
-    out.resize(frames * 2, 0.0);
+    out.extend(rs.finish());
     out
 }
 

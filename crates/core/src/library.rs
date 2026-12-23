@@ -2788,41 +2788,48 @@ impl Library {
             WHERE s.at >= 946684800 AND NOT EXISTS (SELECT 1 FROM plays_log p JOIN tracks t ON t.path = p.path
                               WHERE p.at BETWEEN s.at - 600 AND s.at + 600 AND lower(t.title) = lower(s.track)))";
 
-    /// Years with listens, newest first.
-    pub fn recap_years(&self) -> Vec<i32> {
-        self.db
-            .prepare(&format!(
-                "{} SELECT DISTINCT CAST(strftime('%Y', at, 'unixepoch', 'localtime') AS INTEGER) y FROM listens ORDER BY y DESC",
-                Self::LISTENS
-            ))
-            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
-            .unwrap_or_default()
+    /// The years with listens, newest first, and the recap of `year` (the newest if it has none). None: no listens yet.
+    pub fn recap(&self, year: Option<i32>) -> Option<(Vec<i32>, YearRecap)> {
+        // every listen once, with its local time worked out: the questions below would each go through them all again
+        let made = self.db.execute_batch(&format!(
+            "DROP TABLE IF EXISTS temp.listened;
+             CREATE TEMP TABLE listened AS {} SELECT *, CAST(strftime('%Y', local) AS INTEGER) y FROM
+                (SELECT *, datetime(at, 'unixepoch', 'localtime') local FROM listens);
+             CREATE INDEX temp.listened_y ON listened(y);",
+            Self::LISTENS
+        ));
+        let years: Vec<i32> = made
+            .and_then(|()| self.db.prepare("SELECT DISTINCT y FROM listened ORDER BY y DESC")?.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        let y = year.filter(|y| years.contains(y)).or(years.first().copied());
+        let out = y.map(|y| (years, self.year_recap(y)));
+        let _ = self.db.execute_batch("DROP TABLE IF EXISTS temp.listened");
+        out
     }
 
-    pub fn year_recap(&self, year: i32) -> YearRecap {
-        let l = Self::LISTENS;
-        let in_year = "strftime('%Y', at, 'unixepoch', 'localtime') = ?1";
-        let rows = |sql: String, y: &str| -> Vec<(String, i64)> {
+    /// Of the listens in the table `recap` makes.
+    fn year_recap(&self, year: i32) -> YearRecap {
+        let rows = |sql: String, y: i32| -> Vec<(String, i64)> {
             self.db
                 .prepare(&sql)
                 .and_then(|mut q| q.query_map([y], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?.collect())
                 .unwrap_or_default()
         };
-        let top = |key: &str, y: &str, n: usize| {
-            rows(format!("{l} SELECT {key} AS k, COUNT(*) AS c FROM listens WHERE {in_year} AND k != '' GROUP BY k COLLATE NOCASE ORDER BY c DESC, k COLLATE NOCASE LIMIT {n}"), y)
+        let top = |key: &str, y: i32, n: usize| {
+            rows(format!("SELECT {key} AS k, COUNT(*) AS c FROM listened WHERE y = ?1 AND k != '' GROUP BY k COLLATE NOCASE ORDER BY c DESC, k COLLATE NOCASE LIMIT {n}"), y)
         };
-        let totals = |y: &str| -> (i64, f64) {
+        let totals = |y: i32| -> (i64, f64) {
             self.db
-                .query_row(&format!("{l} SELECT COUNT(*), COALESCE(SUM(ms), 0) FROM listens WHERE {in_year}"), [y], |r| {
+                .query_row("SELECT COUNT(*), COALESCE(SUM(ms), 0) FROM listened WHERE y = ?1", [y], |r| {
                     Ok((r.get(0)?, r.get::<_, i64>(1)? as f64 / 3.6e6))
                 })
                 .unwrap_or((0, 0.0))
         };
-        let (y, prev) = (year.to_string(), (year - 1).to_string());
-        let (plays, hours) = totals(&y);
+        let (y, prev) = (year, year - 1);
+        let (plays, hours) = totals(y);
         // counts per local month / hour / weekday
         let spread = |fmt: &str| -> Vec<(usize, i64)> {
-            rows(format!("{l} SELECT strftime('{fmt}', at, 'unixepoch', 'localtime') k, COUNT(*) FROM listens WHERE {in_year} GROUP BY k"), &y)
+            rows(format!("SELECT strftime('{fmt}', local) k, COUNT(*) FROM listened WHERE y = ?1 GROUP BY k"), y)
                 .into_iter()
                 .filter_map(|(k, n)| Some((k.parse().ok()?, n)))
                 .collect()
@@ -2846,29 +2853,28 @@ impl Library {
         // days listened and the longest run of consecutive days
         let day_nums: Vec<i64> = self
             .db
-            .prepare(&format!("{l} SELECT DISTINCT CAST(julianday(date(at, 'unixepoch', 'localtime')) AS INTEGER) d FROM listens WHERE {in_year} ORDER BY d"))
-            .and_then(|mut q| q.query_map([&y], |r| r.get(0))?.collect())
+            .prepare("SELECT DISTINCT CAST(julianday(date(local)) AS INTEGER) d FROM listened WHERE y = ?1 ORDER BY d")
+            .and_then(|mut q| q.query_map([y], |r| r.get(0))?.collect())
             .unwrap_or_default();
         let (mut streak, mut run) = (0i64, 0i64);
         for (i, d) in day_nums.iter().enumerate() {
             run = if i > 0 && day_nums[i - 1] + 1 == *d { run + 1 } else { 1 };
             streak = streak.max(run);
         }
-        let artists = top("artist", &y, 5);
-        let last_ranks: Vec<String> = top("artist", &prev, 50).into_iter().map(|a| a.0.to_lowercase()).collect();
+        let artists = top("artist", y, 5);
+        let last_ranks: Vec<String> = top("artist", prev, 50).into_iter().map(|a| a.0.to_lowercase()).collect();
         let artists_last_rank = artists.iter().map(|(a, _)| last_ranks.iter().position(|b| *b == a.to_lowercase()).map(|i| i + 1)).collect();
         // artists whose first listen ever is in this year
-        let new_sql = format!(
-            "{l}, firsts AS (SELECT lower(artist) a, MIN(at) f FROM listens WHERE artist != '' GROUP BY lower(artist))
-             SELECT MIN(artist), COUNT(*) c FROM listens JOIN firsts ON firsts.a = lower(listens.artist)
-             WHERE strftime('%Y', firsts.f, 'unixepoch', 'localtime') = ?1 AND {in_year} GROUP BY firsts.a ORDER BY c DESC, MIN(artist) COLLATE NOCASE"
-        );
-        let new_all = rows(new_sql, &y);
+        let new_sql =
+            "WITH firsts AS (SELECT lower(artist) a, MIN(at) f FROM listened WHERE artist != '' GROUP BY lower(artist))
+             SELECT MIN(artist), COUNT(*) c FROM listened JOIN firsts ON firsts.a = lower(listened.artist)
+             WHERE strftime('%Y', firsts.f, 'unixepoch', 'localtime') = CAST(?1 AS TEXT) AND y = ?1 GROUP BY firsts.a ORDER BY c DESC, MIN(artist) COLLATE NOCASE";
+        let new_all = rows(new_sql.into(), y);
         let first_song = self
             .db
             .query_row(
-                &format!("{l} SELECT title || CASE WHEN artist != '' THEN ' — ' || artist ELSE '' END FROM listens WHERE {in_year} ORDER BY at LIMIT 1"),
-                [&y],
+                "SELECT title || CASE WHEN artist != '' THEN ' — ' || artist ELSE '' END FROM listened WHERE y = ?1 ORDER BY at LIMIT 1",
+                [y],
                 |r| r.get(0),
             )
             .ok();
@@ -2878,18 +2884,18 @@ impl Library {
             hours,
             days: day_nums.len() as i64,
             streak,
-            songs: top("title || CASE WHEN artist != '' THEN ' — ' || artist ELSE '' END", &y, 5),
+            songs: top("title || CASE WHEN artist != '' THEN ' — ' || artist ELSE '' END", y, 5),
             artists,
             artists_last_rank,
-            albums: top("album", &y, 5),
-            genres: top("genre", &y, 5),
+            albums: top("album", y, 5),
+            genres: top("genre", y, 5),
             new_artists: new_all.len() as i64,
             top_new_artists: new_all.into_iter().take(5).collect(),
             months,
             hours_of_day,
             weekdays,
             first_song,
-            last_year: totals(&prev),
+            last_year: totals(prev),
         }
     }
 

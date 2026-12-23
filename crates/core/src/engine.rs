@@ -170,8 +170,9 @@ pub enum Cmd {
     RepeatTimes(u32),
     /// Loop the current song between A and B (ms); None ends the loop. A track change ends it too.
     SetAbLoop(Option<(u64, u64)>),
-    /// The current song's end marker (ms): it ends there as if the file did. For this song only.
-    SetEndMark(Option<u64>),
+    /// A song's start and end markers (ms, 0 = none), for the one playing: it ends there as if the file did, and starts
+    /// there when it's played again (repeat).
+    SetMarks { path: String, start: u64, end: u64 },
     /// Swap back to the queue the last Queue/QueueMode replaced, at the song and place it was left.
     RestorePrevious,
     /// Move a queue entry (drag to reorder); what's playing keeps playing.
@@ -492,6 +493,8 @@ struct Track {
     index: usize,
     /// The frame count of `played` at which this track starts.
     start: u64,
+    /// Where in the song that is, ms.
+    base_ms: u64,
     path: String,
     tags: Tags,
     dur_ms: u64,
@@ -502,11 +505,12 @@ struct Track {
 }
 
 impl Track {
-    fn new(index: usize, path: &std::path::Path, d: &Decoder, start: u64, gain_lin: f32) -> Self {
+    fn new(index: usize, path: &std::path::Path, d: &Decoder, start: u64, base_ms: u64, gain_lin: f32) -> Self {
         let dur_ms = d.frames.map_or(0, |f| f * 1000 / d.rate.max(1) as u64);
         Track {
             index,
             start,
+            base_ms,
             path: path.to_string_lossy().into_owned(),
             tags: d.tags.clone(),
             dur_ms,
@@ -622,8 +626,8 @@ struct Run {
     stop_after_songs: u32,
     /// A–B loop: the song it was set on, A and B in ms.
     ab: Option<(String, u64, u64)>,
-    /// A song's saved end marker: the song it's for, and where it ends, ms.
-    end_mark: Option<(String, u64)>,
+    /// The playing song's saved markers: its path, where it starts and where it ends, ms (0 = not set).
+    marks: Option<(String, u64, u64)>,
     /// The song Stop ended: counted as played once something else starts, not if Play goes on with it (it was counted
     /// and scrobbled twice).
     unfinished: Option<TrackOutcome>,
@@ -696,7 +700,7 @@ impl Run {
             repeat_left: 0,
             stop_after_songs: 0,
             ab: None,
-            end_mark: None,
+            marks: None,
             unfinished: None,
             gapless: true,
             skip_silence: false,
@@ -930,9 +934,8 @@ impl Run {
                 self.repeat_left = n;
                 self.sync_settings_status();
             }
-            Cmd::SetEndMark(at) => {
-                let path = snapshot(&self.sh).path;
-                self.end_mark = at.filter(|_| !path.is_empty()).map(|at| (path, at));
+            Cmd::SetMarks { path, start, end } => {
+                self.marks = (start > 0 || end > 0).then_some((path, start, if end > start { end } else { 0 }));
             }
             Cmd::SetAbLoop(ab) => {
                 let path = snapshot(&self.sh).path;
@@ -1167,7 +1170,7 @@ impl Run {
                         let clamped_ms = d.frames.map_or(pos_ms, |f| pos_ms.min(f * 1000 / d.rate.max(1) as u64));
                         let _ = d.seek(clamped_ms);
                         let gain = compute_gain(&d, self.rg_mode, self.album_gain, self.prevent_clipping, self.preamp_db, self.untagged_db);
-                        let t = Track::new(idx, &self.queue[idx], &d, self.pushed, gain);
+                        let t = Track::new(idx, &self.queue[idx], &d, self.pushed, clamped_ms, gain);
                         self.cur_gain = t.gain_lin;
                         self.dec = Some(d);
                         self.state = State::Stopped;
@@ -1307,26 +1310,31 @@ impl Run {
         Some(Duration::from_millis(b - s.pos_ms))
     }
 
+    /// Takes a just opened song to its start marker, if it's the one that has just played (repeat): the app only sends a
+    /// song's markers when another song comes on. Returns where it starts, ms.
+    fn to_start_mark(&self, p: &std::path::Path, d: &mut Decoder) -> u64 {
+        let Some((path, start, _)) = self.marks.as_ref().filter(|m| m.1 > 0) else { return 0 };
+        let past_the_end = d.frames.is_some_and(|f| *start >= f * 1000 / d.rate.max(1) as u64);
+        if p.to_string_lossy() == *path && !past_the_end && d.seek(*start).is_ok() { *start } else { 0 }
+    }
+
     /// A song with an end marker moves on there, counted as played. Returns how long until the marker.
     fn check_end_mark(&mut self) -> Option<Duration> {
-        let (path, at) = self.end_mark.clone()?;
-        let s = snapshot(&self.sh);
-        if s.path != path {
-            self.end_mark = None;
+        let (path, _, at) = self.marks.as_ref()?;
+        let (s, at) = (snapshot(&self.sh), *at);
+        if s.path != *path {
+            self.marks = None;
             return None;
         }
-        if s.state != State::Playing || self.ab.is_some() {
+        if at == 0 || s.state != State::Playing || self.ab.is_some() {
             return None; // an A–B loop inside the song wins
         }
         if s.pos_ms + 5 < at {
             return Some(Duration::from_millis(at - s.pos_ms));
         }
-        self.end_mark = None;
         self.emit_outcome(false);
         match self.next_auto_index(self.index) {
             Some(n) => {
-                // the same song again (repeat): it ends there again
-                self.end_mark = self.queue.get(n).filter(|p| p.to_string_lossy() == path).map(|_| (path, at));
                 self.used_repeat(n);
                 self.skip_to(n);
                 self.song_started();
@@ -1453,6 +1461,7 @@ impl Run {
             }
         };
         let mut d = d;
+        let at_ms = self.to_start_mark(&self.queue[i], &mut d);
         let want_ch = self.surround_ch(&d);
         d.native = want_ch > 2;
         if want_ch > 2 || self.surround_now() {
@@ -1495,7 +1504,7 @@ impl Run {
             self.fade_in_rem = 0;
         }
         let gain = compute_gain(&d, self.rg_mode, self.album_gain, self.prevent_clipping, self.preamp_db, self.untagged_db);
-        let t = Track::new(i, &self.queue[i], &d, self.pushed, gain);
+        let t = Track::new(i, &self.queue[i], &d, self.pushed, at_ms, gain);
         self.cur_gain = t.gain_lin;
         (self.index, self.dec_index, self.dec, self.state) = (i, i, Some(d), State::Playing);
         (self.lead_trim, self.quiet) = (true, Vec::new());
@@ -1794,7 +1803,7 @@ impl Run {
 
         // a surround song next: no blend (it's stereo); it starts on its own surround output after this one ends
         let opened = opened.filter(|(_, d)| self.surround_ch(d) == 2);
-        let Some((next_i, next_d)) = opened else {
+        let Some((next_i, mut next_d)) = opened else {
             // End of queue (`Repeat::Off`): flush the final track's natural tail untouched.
             self.pushed += (tail.len() / 2) as u64;
             self.sh.buf.lock().unwrap().extend(tail);
@@ -1809,10 +1818,11 @@ impl Run {
             out_rate = next_d.rate;
         }
 
+        let at_ms = self.to_start_mark(&self.queue[next_i], &mut next_d);
         let next_rs = (next_d.rate != out_rate).then(|| StereoResampler::new(next_d.rate, out_rate));
         let next_gain = compute_gain(&next_d, self.rg_mode, self.album_gain, self.prevent_clipping, self.preamp_db, self.untagged_db);
 
-        let t = Track::new(next_i, &self.queue[next_i], &next_d, self.pushed, next_gain);
+        let t = Track::new(next_i, &self.queue[next_i], &next_d, self.pushed, at_ms, next_gain);
         // the next song is the one decoding from here; what the time-stretch still holds is the old one's
         (self.dec_index, self.dec, self.resamp) = (next_i, Some(next_d), next_rs);
         (self.stretch, self.pitch_rs) = (None, None);
@@ -1867,10 +1877,11 @@ impl Run {
             && (out_rate == d.rate || (self.own_resampler && out_ch == 2))
         {
             d.native = out_ch > 2;
+            let at_ms = self.to_start_mark(p, &mut d);
             // another rate with in-app resampling: convert it and carry on, no gap
             self.resamp = (out_rate != d.rate).then(|| StereoResampler::new(d.rate, out_rate));
             let gain = compute_gain(&d, self.rg_mode, self.album_gain, self.prevent_clipping, self.preamp_db, self.untagged_db);
-            let t = Track::new(i, p, &d, self.pushed, gain);
+            let t = Track::new(i, p, &d, self.pushed, at_ms, gain);
             self.cur_gain = t.gain_lin;
             self.next.push_back(t);
             self.used_repeat(i);
@@ -2114,7 +2125,7 @@ impl Run {
         log(&format!("track {} {}", t.index, t.path));
         let mut s = self.sh.status.lock().unwrap();
         let gain_db = if t.gain_lin > 0.0 { 20.0 * t.gain_lin.log10() } else { 0.0 };
-        (s.index, s.path, s.tags, s.dur_ms, s.start, s.base_ms, s.state) = (t.index, t.path, t.tags, t.dur_ms, t.start, 0, self.state);
+        (s.index, s.path, s.tags, s.dur_ms, s.start, s.base_ms, s.state) = (t.index, t.path, t.tags, t.dur_ms, t.start, t.base_ms, self.state);
         (s.src_rate, s.src_channels) = (t.src_rate, t.src_channels);
         s.queue_len = self.queue.len();
         s.queue_seq = self.queue_seq;
@@ -2652,6 +2663,21 @@ mod tests {
         run.seek(5_000);
         assert_eq!(run.sh.status.lock().unwrap().base_ms, 999);
         songs.iter().for_each(|p| drop(std::fs::remove_file(p)));
+    }
+
+    /// A song with a start marker starts there again when it repeats; another song, or a marker past the end, doesn't.
+    #[test]
+    fn a_repeat_starts_at_the_start_marker() {
+        let p = write_wav("mark", &(0..44_100).flat_map(|i| [(i / 2) as i16; 2]).collect::<Vec<_>>());
+        let mut run = Run::new(Arc::new(Shared::default()));
+        for (path, start, want) in [(p.clone(), 500, 500), (p.clone(), 5_000, 0), (PathBuf::from("other"), 500, 0)] {
+            run.handle(Cmd::SetMarks { path: path.to_string_lossy().into(), start, end: 0 });
+            let mut d = Decoder::open(&p).unwrap();
+            assert_eq!(run.to_start_mark(&p, &mut d), want);
+            let first = d.next().unwrap()[0] * 32_768.0;
+            assert!((first - want as f32 * 44.1 / 2.0).abs() < 2.0, "{first}");
+        }
+        let _ = std::fs::remove_file(p);
     }
 
     /// Repeat all, and the last songs are gone: round to the first one that opens, not a stop.

@@ -341,8 +341,8 @@ impl CoreContext {
                 if start > 0 && st.pos_ms < 3_000 {
                     self.engine.send(Cmd::Seek(start));
                 }
-                if end > start {
-                    self.engine.send(Cmd::SetEndMark(Some(end)));
+                if start > 0 || end > 0 {
+                    self.engine.send(Cmd::SetMarks { path: st.path.clone(), start, end });
                 }
             }
             // per-track resume for long tracks: pick up where it was left, forget it once (nearly) finished.
@@ -1744,6 +1744,15 @@ struct Toast {
     until: Instant,
 }
 
+/// The year in review, on its way from the thread that works it out.
+#[derive(Default)]
+enum RecapAnswer {
+    #[default]
+    None,
+    Busy,
+    Ready(Option<(Vec<i32>, player_core::library::YearRecap)>),
+}
+
 struct DecodedArt {
     path: String,
     image: Option<ColorImage>,
@@ -1803,8 +1812,11 @@ pub struct PlayerApp {
     cached_summary: (i64, i64, i64, i64, i64),
     /// Listening stats for Settings, re-read at most once a minute.
     cached_stats: Option<(Instant, player_core::library::ListeningStats)>,
-    /// Year in review: the years with plays, and the open one's recap (re-read at most once a minute).
-    cached_recap: Option<(u64, Vec<i32>, player_core::library::YearRecap)>,
+    /// Year in review: the years with plays and the open one's recap, worked out in the background.
+    cached_recap: Option<(Vec<i32>, player_core::library::YearRecap)>,
+    /// The library state (`db_rev`) and year it was last asked for, and the answer when it's there.
+    recap_asked: Option<(u64, Option<i32>)>,
+    recap_answer: Arc<Mutex<RecapAnswer>>,
 
     // Queue cache
     cached_queue_seq: u64,
@@ -2056,6 +2068,8 @@ impl PlayerApp {
             cached_summary: (0, 0, 0, 0, 0),
             cached_stats: None,
             cached_recap: None,
+            recap_asked: None,
+            recap_answer: Arc::default(),
             cached_queue_seq: u64::MAX,
             cached_queue_rows: Vec::new(),
             cached_queue_ms: 0,
@@ -2254,6 +2268,17 @@ impl PlayerApp {
             self.lib = self.core.open_lib().ok();
         }
         self.lib.as_ref()
+    }
+
+    /// Works out the year in review away from the UI thread: years of scrobbles take a while.
+    fn ask_recap(&self, ctx: &egui::Context, year: Option<i32>) {
+        let (core, answer, ctx) = (Arc::clone(&self.core), Arc::clone(&self.recap_answer), ctx.clone());
+        *answer.lock().unwrap() = RecapAnswer::Busy;
+        std::thread::spawn(move || {
+            let r = core.open_lib().ok().and_then(|lib| lib.recap(year));
+            *answer.lock().unwrap() = RecapAnswer::Ready(r);
+            ctx.request_repaint();
+        });
     }
 
     fn net_share_ui(&mut self, ui: &mut egui::Ui) {
@@ -4975,7 +5000,7 @@ impl PlayerApp {
                             if let Some(lib) = self.ensure_lib() {
                                 let _ = lib.set_markers(&status.path, a, b);
                             }
-                            self.core.engine.send(Cmd::SetEndMark((b > 0).then_some(b)));
+                            self.core.engine.send(Cmd::SetMarks { path: status.path.clone(), start: a, end: b });
                             ui.close();
                         }
                     });
@@ -7423,18 +7448,21 @@ impl PlayerApp {
                 }
                 // Year in review (like Last.fm's): re-read when the library changes or another year is picked
                 let rev = self.core.db_rev.load(Ordering::Relaxed);
-                let want = self.cached_recap.as_ref().map(|r| r.2.year);
-                if self.cached_recap.as_ref().is_none_or(|(r, _, _)| *r != rev)
-                    && let Some(lib) = self.ensure_lib()
-                {
-                    let years = lib.recap_years();
-                    if let Some(y) = want.filter(|y| years.contains(y)).or(years.first().copied()) {
-                        let r = lib.year_recap(y);
-                        self.cached_recap = Some((rev, years, r));
+                let busy = {
+                    let mut answer = self.recap_answer.lock().unwrap();
+                    if let RecapAnswer::Ready(r) = &mut *answer {
+                        self.cached_recap = r.take();
+                        *answer = RecapAnswer::None;
                     }
+                    matches!(*answer, RecapAnswer::Busy)
+                };
+                if !busy && self.recap_asked.is_none_or(|(r, _)| r != rev) {
+                    let year = self.recap_asked.and_then(|(_, y)| y);
+                    self.recap_asked = Some((rev, year));
+                    self.ask_recap(ui.ctx(), year);
                 }
                 let mut pick: Option<i32> = None;
-                if let Some((_, years, r)) = &self.cached_recap {
+                if let Some((years, r)) = &self.cached_recap {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Year in review").size(14.0).strong().color(p.text_primary));
                     ui.horizontal_wrapped(|ui| {
@@ -7487,11 +7515,9 @@ impl PlayerApp {
                     }
                     ui.label(RichText::new("This app's plays plus imported Last.fm scrobbles; scrobbles count 3.5 min unless the song is in your library.").size(11.5).color(p.text_muted));
                 }
-                if let Some(y) = pick
-                    && let Some(lib) = self.ensure_lib()
-                {
-                    let years = lib.recap_years();
-                    self.cached_recap = Some((rev, years, lib.year_recap(y)));
+                if pick.is_some() {
+                    self.recap_asked = Some((u64::MAX, pick)); // asked again at the next frame, for this year
+                    ui.ctx().request_repaint();
                 }
             });
 
@@ -7993,7 +8019,7 @@ impl PlayerApp {
                 && let Ok((loved, top, seas, scr)) = self.core.open_lib().and_then(|mut l| l.import_lastfm_dir(&lfm))
             {
                 self.core.bump_rev();
-                self.cached_recap = None;
+                (self.cached_recap, self.recap_asked) = (None, None);
                 self.show_toast(format!("Imported {loved} liked, {top} plays, {seas} seasonal, {scr} scrobbles"), None);
             }
             ui.add_space(20.0);

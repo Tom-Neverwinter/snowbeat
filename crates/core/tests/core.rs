@@ -434,13 +434,13 @@ fn library_sqlite_ratings_cooldowns_and_seasonal_rules() {
     assert_eq!((st.plays_month, st.plays_all), (3, 5));
     assert!((st.hours_all - 5.0 / 60.0).abs() < 1e-6, "{}", st.hours_all);
     // Year in review: all five plays are mid-2026 (no time-zone edge)
-    assert_eq!(lib.recap_years(), [2026]);
-    let r = lib.year_recap(2026);
+    let (years, r) = lib.recap(Some(2026)).unwrap();
+    assert_eq!(years, [2026]);
     assert_eq!((r.plays, r.days), (5, 2));
     assert_eq!(r.songs[0].1, 3, "C: two in June and one in July");
     assert!(r.songs[0].0.starts_with("Tone C"), "{:?}", r.songs);
     assert_eq!(r.months[6], 3, "three in July");
-    assert_eq!(lib.year_recap(2025).plays, 0);
+    assert_eq!(lib.recap(Some(2025)).unwrap().1.year, 2026, "no plays in 2025: the newest year");
 
     // Last.fm scrobbles join the year in review; one that is the same listen as a local play counts once
     let lfm = std::env::temp_dir().join(format!("player-lfm-{}", std::process::id()));
@@ -470,15 +470,15 @@ fn library_sqlite_ratings_cooldowns_and_seasonal_rules() {
     .unwrap();
     assert_eq!(lib.import_lastfm_dir(&lfm).unwrap().3, 4);
     assert_eq!(lib.import_lastfm_dir(&lfm).unwrap().3, 4, "re-import replaces, not adds");
-    assert_eq!(lib.recap_years(), [2026, 2025]);
-    let r = lib.year_recap(2026);
+    let (years, r) = lib.recap(None).unwrap();
+    assert_eq!(years, [2026, 2025]);
     assert_eq!(r.plays, 7, "5 local + 2 scrobbles; the duplicate of C is dropped");
     assert_eq!(r.streak, 2, "March 1-2");
     assert_eq!((r.months[2], r.last_year.0), (2, 1));
     assert!(r.top_new_artists.contains(&("Other, Band".to_string(), 2)), "{:?}", r.top_new_artists);
     assert!(!r.top_new_artists.iter().any(|a| a.0 == "New Band"), "first heard in 2025");
     assert_eq!(r.first_song.as_deref(), Some("Song Y — Other, Band"));
-    assert_eq!(lib.year_recap(2025).new_artists, 1);
+    assert_eq!(lib.recap(Some(2025)).unwrap().1.new_artists, 1);
     std::fs::remove_dir_all(&lfm).ok();
 
     // Sort options: by plays puts the most played first; by title is the default; every order lists every song
@@ -822,7 +822,7 @@ fn engine_end_marker_moves_on_early() {
         seq = e.status().seq;
     }
     let t0 = std::time::Instant::now();
-    e.send(Cmd::SetEndMark(Some(400)));
+    e.send(Cmd::SetMarks { path: fx("a-44k.flac").to_string_lossy().into(), start: 0, end: 400 });
     let at_b = loop {
         let s = e.wait(seq, Duration::from_secs(5));
         assert!(s.seq != seq, "engine stalled");
@@ -832,6 +832,33 @@ fn engine_end_marker_moves_on_early() {
         }
     };
     assert!(at_b < Duration::from_millis(800), "B started at the 400 ms marker, not A's 1 s end: {at_b:?}");
+}
+
+/// Repeat one with markers: each time round plays from the start marker, whether the end marker or the file ends it, also
+/// with a crossfade.
+#[test]
+#[ignore = "needs an audio output device; run with --ignored"]
+fn engine_repeat_keeps_both_markers() {
+    let path = fx("a-44k.flac"); // 1 s
+    for (end, fade) in [(700, 0), (0, 0), (0, 200)] {
+        let e = Engine::new();
+        e.send(Cmd::SetCrossfadeMs(fade));
+        e.send(Cmd::SetRepeat(player_core::engine::Repeat::One));
+        e.send(Cmd::Queue(vec![path.clone()], 0));
+        e.send(Cmd::Seek(400));
+        e.send(Cmd::SetMarks { path: path.to_string_lossy().into(), start: 400, end });
+        std::thread::sleep(Duration::from_millis(300));
+        let (mut rounds, mut last) = (0, 0);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_millis(2_500) {
+            let s = e.status();
+            assert!(s.state == State::Playing && s.pos_ms >= 400 && (end == 0 || s.pos_ms < end + 60), "{end} {fade}: {}", s.pos_ms);
+            rounds += u32::from(s.pos_ms + 100 < last);
+            last = s.pos_ms;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rounds >= 3, "{end} {fade}: {rounds} rounds");
+    }
 }
 
 #[test]
@@ -2747,6 +2774,67 @@ fn mp3_and_aac_line_up_with_the_original() {
         }
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Parts with other sample rates in one file (`cat a.mp3 b.mp3`): the whole file plays, each part at its own pitch and for
+/// its own time, and seeks land in the right one. The first part's tag, if any, speaks of that part only.
+#[test]
+fn joined_files_keep_pitch_and_place() {
+    use player_core::encode::{EncodeFormat, encode_pcm};
+    let dir = std::env::temp_dir().join(format!("player-joined-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 2 s each: rate, tone
+    let parts = [(44_100u32, 500.0f64), (22_050, 1_000.0), (48_000, 2_000.0), (44_100, 3_000.0)];
+    let tone = |rate: u32, hz: f64| -> Vec<f32> {
+        (0..rate * 2).flat_map(|i| [(std::f64::consts::TAU * hz * i as f64 / rate as f64).sin() as f32 * 0.3; 2]).collect()
+    };
+    let aac = |profile| {
+        parts.iter().fold(Vec::new(), |mut file, &(rate, hz)| {
+            let config = chelys_aac::Config::new(rate, 2, chelys_aac::Rate::Constant { bits_per_second: 64_000 }).profile(profile);
+            let mut enc = chelys_aac::Encoder::new(config).unwrap();
+            enc.encode_interleaved(&tone(rate, hz), &mut file).unwrap();
+            enc.finish(&mut file);
+            file
+        })
+    };
+    let mp3: Vec<Vec<u8>> = (0..parts.len())
+        .map(|i| {
+            let out = dir.join("part.mp3");
+            encode_pcm(&tone(parts[i].0, parts[i].1), parts[i].0, &Default::default(), &out, EncodeFormat::Mp3 { kbps: 64 }).unwrap();
+            std::fs::read(&out).unwrap()
+        })
+        .collect();
+    let id3 = [&b"ID3\x03\0\0\0\0\x10\0"[..], &[0; 2048]].concat(); // the head of the next file
+    for (name, file) in [("lc.aac", aac(chelys_aac::Profile::Lc)), ("he.aac", aac(chelys_aac::Profile::He)), ("a.mp3", mp3.join(&id3[..]))] {
+        let path = dir.join(name);
+        std::fs::write(&path, file).unwrap();
+        let mut d = player_core::decode::Decoder::open(&path).unwrap();
+        assert_eq!(d.rate, 44_100);
+        let whole: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+        let secs = whole.len() as f64 / 2.0 / 44_100.0;
+        assert!((8.0..8.8).contains(&secs), "{name}: {secs} s");
+        assert!((d.frames.unwrap() as f64 / 44_100.0 - secs).abs() < 0.1, "{name}: says {:?}, plays {secs} s", d.frames);
+        // how often the wave goes up through zero is its pitch
+        let pitch = |v: &[f32]| v.as_chunks::<2>().0.windows(2).filter(|w| w[0][0] < 0.0 && w[1][0] >= 0.0).count() as f64 / (v.len() as f64 / 88_200.0);
+        for (i, (_, hz)) in parts.iter().enumerate() {
+            let ms = i as u64 * 2_100 + 1_000; // each part is a little over 2 s
+            let from = ms as usize * 441 / 10 * 2;
+            let got = pitch(&whole[from..from + 44_100]);
+            assert!((got - hz).abs() < 8.0, "{name} part {i}: {got} Hz, not {hz}");
+            let mut s = player_core::decode::Decoder::open(&path).unwrap();
+            for _ in 0..2 {
+                s.seek(ms).unwrap();
+                let v: Vec<f32> = std::iter::from_fn(|| s.next()).flatten().take(44_100).collect();
+                assert!((pitch(&v) - hz).abs() < 8.0, "{name} part {i} after a seek: {} Hz", pitch(&v));
+            }
+        }
+        // to the end after a seek: as long as playing through
+        let mut s = player_core::decode::Decoder::open(&path).unwrap();
+        s.seek(5_000).unwrap();
+        let rest = std::iter::from_fn(|| s.next()).flatten().count() as f64 / 88_200.0;
+        assert!((rest + 5.0 - secs).abs() < 0.12, "{name}: {rest} s left after 5 s of {secs}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The length of an AAC file is what it plays, and after a seek it sounds as it does played through to there: at the
