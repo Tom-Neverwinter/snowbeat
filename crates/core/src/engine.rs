@@ -2660,6 +2660,7 @@ mod tests {
         playing(&mut run);
         run.index = 0;
         run.dec_index = 0;
+        run.state = State::Stopped; // so that it needs no output: GitHub's test machine has none
         run.seek(5_000);
         assert_eq!(run.sh.status.lock().unwrap().base_ms, 999);
         songs.iter().for_each(|p| drop(std::fs::remove_file(p)));

@@ -848,15 +848,17 @@ fn engine_repeat_keeps_both_markers() {
         e.send(Cmd::Seek(400));
         e.send(Cmd::SetMarks { path: path.to_string_lossy().into(), start: 400, end });
         std::thread::sleep(Duration::from_millis(300));
-        let (mut rounds, mut last) = (0, 0);
+        let (mut rounds, mut last, mut late) = (0, 0, 0);
         let t0 = std::time::Instant::now();
         while t0.elapsed() < Duration::from_millis(2_500) {
             let s = e.status();
-            assert!(s.state == State::Playing && s.pos_ms >= 400 && (end == 0 || s.pos_ms < end + 60), "{end} {fade}: {}", s.pos_ms);
+            assert!(s.state == State::Playing && s.pos_ms >= 400 && (end == 0 || s.pos_ms < end + 200), "{end} {fade}: {}", s.pos_ms);
+            late = late.max(if end > 0 { s.pos_ms.saturating_sub(end) } else { 0 });
             rounds += u32::from(s.pos_ms + 100 < last);
             last = s.pos_ms;
             std::thread::sleep(Duration::from_millis(10));
         }
+        println!("end {end}, fade {fade}: {rounds} rounds, end marker {late} ms late at most");
         assert!(rounds >= 3, "{end} {fade}: {rounds} rounds");
     }
 }

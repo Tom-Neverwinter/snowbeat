@@ -5,7 +5,6 @@
 //! of C code (dsd-rst builds pure Rust only).
 
 #[cfg(feature = "ac3")]
-mod joined;
 pub mod ac3;
 pub mod adts;
 pub mod apewv;
@@ -13,6 +12,7 @@ pub mod codecs;
 pub mod cue;
 pub mod decode;
 pub mod dsp;
+mod joined;
 pub mod loudness;
 pub mod plugin;
 #[cfg(feature = "midi")]
