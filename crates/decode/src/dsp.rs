@@ -148,57 +148,97 @@ fn run_filters(filters: &mut [Biquad], o: &mut [f32]) {
     filters.iter_mut().for_each(|f| f.run_block(o));
 }
 
-/// Filters interleaved stereo through `filters` in turn, as [`Biquad::run`] does, but four filters at a time, each a
-/// frame behind the one before: independent sums instead of one long chain, which is what a phone's small cores need
+/// Filters interleaved stereo through `filters` in turn, as [`Biquad::run`] does, but up to four filters at a time, each
+/// a frame behind the one before: independent sums instead of one long chain, which is what a phone's small cores need
 /// to be quick. Written out, as the compiler doesn't find it.
 #[cfg(target_arch = "aarch64")]
 fn run_filters(filters: &mut [Biquad], o: &mut [f32]) {
+    for group in filters.chunks_mut(4) {
+        // a loop for each size: a short group spends no time on filters that aren't there
+        match group.len() {
+            1 => run_group::<1>(group, o),
+            2 => run_group::<2>(group, o),
+            3 => run_group::<3>(group, o),
+            _ => run_group::<4>(group, o),
+        }
+    }
+}
+
+/// `K` filters in turn. What the loop keeps has to fit the CPU's 32 vector registers, or it waits for memory on every
+/// frame: so the numbers of the filters sit two to a register, each filter reads its input straight from the last output
+/// of the one before, and two frames are done per round (then nothing has to be moved along).
+#[cfg(target_arch = "aarch64")]
+fn run_group<const K: usize>(group: &mut [Biquad], o: &mut [f32]) {
     use std::arch::aarch64::*;
-    const K: usize = 4;
-    let (frames, _) = o.as_chunks_mut::<2>();
-    for group in filters.chunks_mut(K) {
-        // a short group is filled up with filters that change nothing
-        let mut f = [Biquad { b0: 1.0, ..Default::default() }; K];
-        f[..group.len()].copy_from_slice(group);
-        // SAFETY: NEON is part of every aarch64 CPU; loads and stores go through arrays of exactly their size
+    /// One filter's numbers: b0 b1, b2 a1, a2.
+    type C = (float64x2_t, float64x2_t, float64x2_t);
+    /// Its state, as in [`Biquad::z`]: left and right in each.
+    type Z = [float64x2_t; 4];
+    /// The newest output of the filter with state `z`, two back for input and output, from its input `x`.
+    #[inline(always)]
+    fn sum(c: &C, x: float64x2_t, [x1, x2, y1, y2]: Z) -> float64x2_t {
+        // SAFETY: NEON is part of every aarch64 CPU
         unsafe {
-            // one vector per filter: left and right
-            let c = f.map(|f| [f.b0, f.b1, f.b2, f.a1, f.a2].map(|v| vdupq_n_f64(v)));
-            let mut z = f.map(|f| std::array::from_fn::<_, 4, _>(|j| vld1q_f64([f.z[0][j], f.z[1][j]].as_ptr())));
-            let step = |c: &[float64x2_t; 5], z: &mut [float64x2_t; 4], x: float64x2_t| {
-                let y = vfmaq_f64(vmulq_f64(c[2], z[1]), c[1], z[0]);
-                let y = vfmaq_f64(vfmsq_f64(y, c[4], z[3]), c[0], x);
-                let y = vfmsq_f64(y, c[3], z[2]);
-                *z = [x, z[0], y, z[2]];
-                y
-            };
-            // what each filter made last step, for the next one; the first and last steps have fewer filters at work
-            let mut made = [vdupq_n_f64(0.0); K];
-            let n = frames.len();
-            for at in 0..n + K - 1 {
-                let new = if at < n { vcvt_f64_f32(vld1_f32(frames[at].as_ptr())) } else { made[0] };
-                let x = [new, made[0], made[1], made[2]];
-                if at >= K - 1 && at < n {
-                    made = [step(&c[0], &mut z[0], x[0]), step(&c[1], &mut z[1], x[1]), step(&c[2], &mut z[2], x[2]), step(&c[3], &mut z[3], x[3])];
-                } else {
-                    for k in 0..K {
-                        if at >= k && at - k < n {
-                            made[k] = step(&c[k], &mut z[k], x[k]);
-                        }
-                    }
-                }
-                if at >= K - 1 {
-                    vst1_f32(frames[at + 1 - K].as_mut_ptr(), vcvt_f32_f64(made[K - 1]));
+            let y = vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(x2, c.1), x1, c.0);
+            let y = vfmaq_laneq_f64::<0>(vfmsq_laneq_f64::<0>(y, y2, c.2), x, c.0);
+            vfmsq_laneq_f64::<1>(y, y1, c.1)
+        }
+    }
+    let (frames, _) = o.as_chunks_mut::<2>();
+    let n = frames.len();
+    // SAFETY: NEON as above; loads and stores go through arrays of exactly their size
+    unsafe {
+        let c: [C; K] = std::array::from_fn(|k| {
+            let f = &group[k];
+            (vld1q_f64([f.b0, f.b1].as_ptr()), vld1q_f64([f.b2, f.a1].as_ptr()), vdupq_n_f64(f.a2))
+        });
+        let mut z: [Z; K] = std::array::from_fn(|k| std::array::from_fn(|j| vld1q_f64([group[k].z[0][j], group[k].z[1][j]].as_ptr())));
+        let load = |fr: &[f32; 2]| vcvt_f64_f32(vld1_f32(fr.as_ptr()));
+        // round `at`: filter k does frame at - k, the last filter first, so each still finds the output it needs
+        let one = |z: &mut [Z; K], frames: &mut [[f32; 2]], at: usize| {
+            for k in (0..K).rev() {
+                if at >= k && at - k < n {
+                    let x = if k == 0 { load(&frames[at]) } else { z[k - 1][2] };
+                    let y = sum(&c[k], x, z[k]);
+                    z[k] = [x, z[k][0], y, z[k][2]];
                 }
             }
-            for (f, z) in f.iter_mut().zip(&z) {
-                for (j, v) in z.iter().enumerate() {
-                    (f.z[0][j], f.z[1][j]) = (vgetq_lane_f64::<0>(*v), vgetq_lane_f64::<1>(*v));
-                }
+            if at + 1 >= K && at + 1 - K < n {
+                vst1_f32(frames[at + 1 - K].as_mut_ptr(), vcvt_f32_f64(z[K - 1][2]));
+            }
+        };
+        let mut at = 0;
+        while at < K - 1 {
+            one(&mut z, frames, at);
+            at += 1;
+        }
+        // every filter at work: two rounds at a time
+        while at + 1 < n {
+            let (a, b) = (load(&frames[at]), load(&frames[at + 1]));
+            for k in (0..K).rev() {
+                let x = if k == 0 { a } else { z[k - 1][2] };
+                let y = sum(&c[k], x, z[k]);
+                (z[k][1], z[k][3]) = (x, y);
+            }
+            vst1_f32(frames[at + 1 - K].as_mut_ptr(), vcvt_f32_f64(z[K - 1][3]));
+            for k in (0..K).rev() {
+                // the newest are now in the odd places
+                let x = if k == 0 { b } else { z[k - 1][3] };
+                let y = sum(&c[k], x, [z[k][1], z[k][0], z[k][3], z[k][2]]);
+                (z[k][0], z[k][2]) = (x, y);
+            }
+            vst1_f32(frames[at + 2 - K].as_mut_ptr(), vcvt_f32_f64(z[K - 1][2]));
+            at += 2;
+        }
+        while at < n + K - 1 {
+            one(&mut z, frames, at);
+            at += 1;
+        }
+        for (f, z) in group.iter_mut().zip(&z) {
+            for (j, v) in z.iter().enumerate() {
+                (f.z[0][j], f.z[1][j]) = (vgetq_lane_f64::<0>(*v), vgetq_lane_f64::<1>(*v));
             }
         }
-        let len = group.len();
-        group.copy_from_slice(&f[..len]);
     }
 }
 

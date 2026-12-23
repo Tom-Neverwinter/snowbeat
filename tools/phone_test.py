@@ -25,6 +25,11 @@ When something looks wrong
     a FAIL you expected  the figures in LIMITS and GROWTH are budgets, not physics: raise them on purpose, with a reason
     odd numbers          run it again; the app may have been scanning, or the phone syncing or updating something
     every figure, with all threads and power parts, is kept with --save in targets/phone-test/NAME.json
+
+Which functions use the CPU, while the app plays (the build's llvm-strip takes the names out: for this, put `cp` in its
+place in android/build-apk.sh, build and install)
+    adb shell simpleperf record --app app.carplayer --call-graph fp -e cpu-clock -f 2000 --duration 30 -o /data/local/tmp/perf.data
+    adb shell simpleperf report -i /data/local/tmp/perf.data --comms AAudio_1 --sort dso,symbol
 """
 import argparse, json, os, re, subprocess, sys, time
 

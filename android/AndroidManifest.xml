@@ -46,6 +46,8 @@
         android:extractNativeLibs="false"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules">
+        <!-- lets adb shell see where CPU time goes (simpleperf); no other app can use it -->
+        <profileable android:shell="true" />
         <meta-data android:name="com.google.android.gms.car.application" android:resource="@xml/automotive_app_desc" />
         <!-- Shizuku hands its binder to the app through this (#167); nothing else can call it -->
         <provider

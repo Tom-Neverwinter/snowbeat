@@ -220,9 +220,9 @@ pub(crate) fn fft(a: &mut [(f32, f32)]) {
     let mut len = 2;
     while len <= n {
         let ang = -std::f32::consts::TAU / len as f32;
+        let turns: Vec<(f32, f32)> = (0..len / 2).map(|k| (ang * k as f32).sin_cos()).collect();
         for start in (0..n).step_by(len) {
-            for k in 0..len / 2 {
-                let (s, c) = (ang * k as f32).sin_cos();
+            for (k, &(s, c)) in turns.iter().enumerate() {
                 let (u, v) = (a[start + k], a[start + k + len / 2]);
                 let t = (v.0 * c - v.1 * s, v.0 * s + v.1 * c);
                 a[start + k] = (u.0 + t.0, u.1 + t.1);
