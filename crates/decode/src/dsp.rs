@@ -324,7 +324,8 @@ impl EqBands {
 }
 
 /// A look-ahead peak limiter: whatever raised the level (ReplayGain or the loudness lift, EQ, compression, reverb,
-/// wide stereo) is brought under 0.95 instead of clipping in Android's mixer or a Bluetooth encoder. The audio is
+/// wide stereo) is brought back to full scale instead of clipping in Android's mixer or a Bluetooth encoder. What fits is never
+/// touched: a ceiling of 0.95 changed every loudly mastered song on its peaks (errors at -46 dB). The audio is
 /// delayed 2 ms; the gain follows the smallest gain any frame in that window needs, smoothed by a 2 ms moving average,
 /// so it is fully down by the time a peak comes out (no overshoot, no clipping) and returns over ~150 ms. While no
 /// frame needs limiting the gain is exactly 1 and samples pass through unchanged, only delayed.
@@ -346,20 +347,14 @@ pub struct Limiter {
     held: Vec<f32>,
     held_sum: f64,
     gain: f32,
-    /// Let samples up to full scale through: bit-perfect output, where a song's own peaks are not to be touched.
-    full_scale: bool,
     /// Frames in a row (at least) that needed no limiting.
     calm: usize,
 }
 
 impl Limiter {
-    fn ceiling(&self) -> f32 {
-        if self.full_scale { 1.0 } else { 0.95 }
-    }
-
     fn reset(&mut self, rate: u32) {
         let ahead = (rate as usize / 500).max(1);
-        *self = Limiter { full_scale: self.full_scale, rate, ahead, delay: vec![0.0; ahead * 2], needs: vec![1.0; ahead], least: 1.0, held: vec![1.0; ahead], held_sum: ahead as f64, gain: 1.0, ..Default::default() };
+        *self = Limiter { rate, ahead, delay: vec![0.0; ahead * 2], needs: vec![1.0; ahead], least: 1.0, held: vec![1.0; ahead], held_sum: ahead as f64, gain: 1.0, ..Default::default() };
     }
 
     pub fn process(&mut self, o: &mut [f32], rate: u32) {
@@ -368,9 +363,8 @@ impl Limiter {
         }
         for block in o.chunks_mut(BLOCK) {
             // most music never needs limiting: once nothing held asks for less gain, only the delay is left to do
-            let ceiling = self.ceiling();
             let idle = self.gain == 1.0 && self.calm > self.ahead * 2;
-            if idle && !block.iter().fold(false, |over, x| over | (x.abs() > ceiling)) {
+            if idle && !block.iter().fold(false, |over, x| over | (x.abs() > 1.0)) {
                 self.delay_only(block);
             } else {
                 self.limit(block);
@@ -394,7 +388,6 @@ impl Limiter {
     /// In short passes over a few frames at a time, each simple enough for the CPU to do several at once.
     fn limit(&mut self, mut o: &mut [f32]) {
         const N: usize = 64;
-        let ceiling = self.ceiling();
         let release = 1.0 - (-1.0 / (0.15 * self.rate as f32)).exp();
         let per_frame = 1.0 / self.ahead as f64;
         while o.len() >= 2 {
@@ -408,7 +401,7 @@ impl Limiter {
             let gains = &mut gains[..n];
             for (g, fr) in gains.iter_mut().zip(&*part) {
                 let peak = fr[0].abs().max(fr[1].abs());
-                *g = if peak > ceiling { ceiling / peak } else { 1.0 };
+                *g = if peak > 1.0 { 1.0 / peak } else { 1.0 };
             }
             // the least gain needed over the look-ahead
             for (g, needs) in gains.iter_mut().zip(&mut self.needs[ring.clone()]) {
@@ -714,7 +707,7 @@ impl Dsp {
         }
     }
 
-    /// Filters interleaved stereo in place, then limits peaks to just under full scale.
+    /// Filters interleaved stereo in place, without limiting the peaks it raises.
     fn process_eq(&mut self, o: &mut [f32]) {
         if !self.settings.on || self.filters.is_empty() {
             return;
@@ -722,11 +715,6 @@ impl Dsp {
         for block in o.chunks_mut(BLOCK) {
             run_filters(&mut self.filters, block);
         }
-    }
-
-    /// Bit-perfect output: the limiter only acts on what is over full scale (a boost), and changes nothing else.
-    pub fn set_full_scale(&mut self, on: bool) {
-        self.limiter.full_scale = on;
     }
 
     /// The peak limiter, last in the chain and always on (see [`Limiter`]).
@@ -762,7 +750,7 @@ mod tests {
         v[1001] = -1.8;
         d.process(&mut v);
         let p = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        assert!((p - 0.95).abs() < 1e-3, "click held at the ceiling: {p}");
+        assert!((p - 1.0).abs() < 1e-3, "click held at full scale: {p}");
         assert!(v[1000 + 192].abs() > 0.9, "and delayed by 96 frames");
     }
 
@@ -894,9 +882,9 @@ mod tests {
         d.set_rate(48_000);
         let mut v = sine(1000.0, 1.34, 48_000, 1.0);
         d.process(&mut v);
-        // every sample, the first transient included, stays at the ceiling: nothing reaches full scale
+        // every sample, the first transient included, stays within full scale
         let p = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        assert!(p <= 0.95 + 1e-4 && peak(&v) > 0.9, "held at the ceiling: {p}");
+        assert!(p <= 1.0 && peak(&v) > 0.95, "held at full scale: {p}");
         // no flat tops: a limited sine is still a sine, so no run of equal samples at the peak
         let flat = v.windows(4).filter(|w| w.iter().all(|x| (x.abs() - p).abs() < 1e-6)).count();
         assert_eq!(flat, 0, "hard-clipped samples");

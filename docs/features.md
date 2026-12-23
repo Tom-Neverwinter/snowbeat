@@ -57,7 +57,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **10-band graphic EQ** *(PA, BP)*
 - [x] ✅ **Parametric EQ with AutoEQ headphone presets** 📋 *(PA)*
 - [x] ✅ **ReplayGain**: track/album, preamp, preamp for untagged files, clipping prevention *(PA)*
-- [x] ✅ **Limiter** *(PA)*
+- [x] ✅ **Limiter** *(PA)*: only acts on what is over full scale; anything else plays sample for sample
 - [x] ✅ **Car profile**: EQ and compression for road noise, switched on when Android Auto connects 📋 *(Plan)*
 - [x] ✅ **Custom number of EQ bands** and frequency range *(PA)*
 - [x] ✅ **Bass and treble tone controls** *(PA)*
@@ -172,7 +172,7 @@ Source: **PA** Poweramp · **BP** BlackPlayer EX · **Plan** media-player-plan.m
 - [x] ✅ **Headset button presses**: double/triple for next/previous, long press *(PA, BP)*
 - [x] ✅ **Long-press volume keys to change track** *(PA)*: setting, while the app is on screen (Android gives apps no volume keys with the screen off)
 - [x] ✅ **Auto-play when Android Auto or Bluetooth connects** *(BP "Bluetooth Connected Start", Plan)*
-- [x] ✅ **Auto-play when a wired headset is plugged in** *(BP "Analog Connected Start")*
+- [x] ✅ **Auto-play when a wired headset is plugged in** *(BP "Analog Connected Start")*: until Android stops the paused player, about a minute after a pause
 - [x] ✅ **Spoken confirmation** of 👍/👎 ("liked", "resting for a month") 📋 *(Plan)*
 - [x] ✅ **Driving mode** (only score ≥ 0, not cooling down, in season) 📋 *(Plan)*
 

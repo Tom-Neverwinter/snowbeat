@@ -218,25 +218,8 @@ fn tag_names(body: &str) -> Vec<String> {
 
 /// A string value from a small JSON answer (`"key":"value"`), with the usual escapes undone.
 pub(crate) fn json_str(body: &str, key: &str) -> Option<String> {
-    let start = body.find(&format!("\"{key}\":\""))? + key.len() + 4;
-    let mut out = String::new();
-    let mut chars = body[start..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?).unwrap_or('?'));
-                }
-                o => out.push(o),
-            },
-            c => out.push(c),
-        }
-    }
-    None
+    let at = body.find(&format!("\"{key}\":\""))? + key.len() + 3; // its opening quote
+    serde_json::Deserializer::from_str(&body[at..]).into_iter::<String>().next()?.ok()
 }
 
 #[cfg(test)]
@@ -274,6 +257,7 @@ mod tests {
     fn reads_json_strings() {
         assert_eq!(json_str(r#"{"session":{"name":"u","key":"abc\"dA","subscriber":0}}"#, "key").as_deref(), Some("abc\"dA"));
         assert_eq!(json_str("{}", "key"), None);
+        assert_eq!(json_str(r#"{"l":"One\r\n\ud83c\udfb5"}"#, "l").as_deref(), Some("One\r\n🎵"));
     }
 
     /// A one-shot HTTP server on localhost: answers `reply` and hands back the request body.

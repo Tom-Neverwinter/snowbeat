@@ -386,7 +386,11 @@ impl Library {
         let n: i64 = db
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tracks', 'settings', 'stats')", [], |r| r.get(0))
             .map_err(|_| "not a Snowbeat backup".to_string())?;
-        if n == 3 { Ok(()) } else { Err("not a Snowbeat backup".into()) }
+        if n != 3 {
+            return Err("not a Snowbeat backup".into());
+        }
+        let sound = db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0));
+        if sound.is_ok_and(|s| s == "ok") { Ok(()) } else { Err("the backup is damaged".into()) }
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -548,6 +552,10 @@ impl Library {
                 let _ = db.execute("ALTER TABLE tracks ADD COLUMN lyrics TEXT NOT NULL DEFAULT ''", []);
                 let _ = db.execute("UPDATE tracks SET mtime = -1", []);
             }
+            // stereo raw AAC files were listed at half their length (and some are called .mp3): read once more
+            if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).is_ok_and(|v| v < 1) {
+                let _ = db.execute_batch("UPDATE tracks SET mtime = -1 WHERE path LIKE '%.aac' OR path LIKE '%.mp3'; PRAGMA user_version = 1;");
+            }
             ready_set.lock().unwrap().insert(path.to_path_buf());
         }
         Ok(Library { db })
@@ -700,6 +708,8 @@ impl Library {
                 rows.push((key.clone(), folder, *mtime, *size, d.tags, dur, hol));
             }
             let rated: Vec<(String, u8)> = rows.iter().filter(|r| r.4.rating > 0).map(|r| (r.0.clone(), r.4.rating)).collect();
+            // before the songs: once those are known, their ratings aren't looked at again
+            self.import_tag_ratings(&rated)?;
             if !rows.is_empty() {
                 let tx = self.db.transaction().map_err(e)?;
                 for (key, folder, mtime, size, t, dur, hol) in rows {
@@ -728,7 +738,6 @@ impl Library {
                 }
                 tx.commit().map_err(e)?;
             }
-            self.import_tag_ratings(&rated)?;
         }
 
         if !gone.is_empty() {
@@ -944,7 +953,8 @@ impl Library {
     pub fn rename_playlist(&self, pl: &Path, name: &str) -> Result<PathBuf, String> {
         let ext = pl.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "m3u8".into());
         let to = pl.with_file_name(format!("{}.{ext}", safe_file_name(name)?));
-        if to.exists() {
+        // storage that ignores case has "Rock" already when "rock" is renamed to it
+        if to.exists() && std::fs::canonicalize(&to).ok() != std::fs::canonicalize(pl).ok() {
             return Err(format!("a playlist called {name} already exists"));
         }
         std::fs::rename(pl, &to).map_err(|e| e.to_string())?;

@@ -37,11 +37,26 @@ pub fn soundfont() -> Result<Arc<SoundFont>, String> {
     Ok(sf)
 }
 
+/// Whether every chunk's length fits in the file: rustysynth sets aside what a damaged one claims, up to 2 GB.
+fn chunks_fit(b: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(head) = b.get(at..at + 8) {
+        at += 8 + u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if at > b.len() {
+            return false;
+        }
+    }
+    true
+}
+
 /// A MIDI file: read now (for its length); the synthesizer starts on the first block, so scanning the library
 /// doesn't load the SoundFont.
 pub fn open(path: &Path) -> Result<OpenedCustom, String> {
-    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file = Arc::new(MidiFile::new(&mut BufReader::new(f)).map_err(|e| format!("{}: {e:?}", path.display()))?);
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !chunks_fit(&bytes) {
+        return Err(format!("{}: a damaged MIDI file", path.display()));
+    }
+    let file = Arc::new(MidiFile::new(&mut &bytes[..]).map_err(|e| format!("{}: {e:?}", path.display()))?);
     // plus a second for the last notes to ring out
     let end = (file.get_length() * RATE as f64) as u64 + RATE as u64;
     let dec = MidiDecoder { file, seq: None, end, pos: 0, left: vec![0.0; 2048], right: vec![0.0; 2048] };

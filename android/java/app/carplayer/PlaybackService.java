@@ -50,6 +50,7 @@ public class PlaybackService extends MediaBrowserService {
     // "_recent": the library's "recent" node is Recently Added
     private static final String RECENT_ROOT = "_recent", RESUME = "resume", TABS_ROOT = "_tabs";
     static final String MEDIA_BUTTON = "app.carplayer.MEDIA_BUTTON";
+    static final String BT_CONNECTED = "app.carplayer.BT_CONNECTED";
 
     private MediaSession session;
     private AudioManager audio;
@@ -162,6 +163,9 @@ public class PlaybackService extends MediaBrowserService {
             if (pick == null || bpRank(m) > bpRank(pick)) pick = m;
         }
         if (pick == null) {
+            // the last rate's format would still hold: this song cut to its bits
+            try { audio.clearPreferredMixerAttributes(media, usb); } catch (Throwable t) { Log.i(TAG, "bit-perfect off: " + t); }
+            Native.cmd(10, 0);
             Log.i(TAG, "bit-perfect: " + usb.getProductName() + " has no bit-perfect mode at " + rate + " Hz");
             Native.notice("Bit-perfect: the DAC doesn't offer " + rate + " Hz; playing through Android's mixer");
             return;
@@ -339,6 +343,8 @@ public class PlaybackService extends MediaBrowserService {
         public void onReceive(Context c, Intent i) {
             // headphones unplugged or Bluetooth dropped: pause when configured rather than blast out of phone speaker
             if (pauseOnNoisy) {
+                resumeOnGain = false; // on hold for a call: it mustn't go on from the phone's speaker afterwards
+                pausedAtZero = false;
                 Native.cmd(Native.PAUSE, 0);
             }
         }
@@ -377,6 +383,7 @@ public class PlaybackService extends MediaBrowserService {
         android.app.UiModeManager ui = getSystemService(android.app.UiModeManager.class);
         if (ui != null && ui.getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_CAR) Native.setCarMode(true);
         btWatchFrom = SystemClock.elapsedRealtime() + 2000;
+        BluetoothReceiver.enable(this, "1".equals(Native.setting("play_on_bt")));
         audio.registerAudioDeviceCallback(btAudio, main);
         getContentResolver().registerContentObserver(android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, mediaChanged);
         Thread w = new Thread(this::watch, "status");
@@ -573,6 +580,10 @@ public class PlaybackService extends MediaBrowserService {
             // Refresh Android Auto's root browse view so Current Album / Artist / Folder links reflect the playing song.
             notifyChildrenChanged(ROOT);
         }
+        if (state != was && state != PlaybackState.STATE_PAUSED) {
+            resumeOnGain = false; // played or stopped by hand: no longer on hold for a call
+            pausedAtZero = false;
+        }
         Notification n = notification(f[6], f[7], bmp);
         main.removeCallbacks(clearPausedNotification);
         if (state == PlaybackState.STATE_PLAYING) {
@@ -733,7 +744,9 @@ public class PlaybackService extends MediaBrowserService {
 
     private boolean startAudio() {
         ensureForeground();
-        return takeFocus();
+        if (takeFocus()) return true;
+        nothingPlays(); // during a call: no "Starting" left behind
+        return false;
     }
 
     /** The voice id the Rust library understands: focus, artist, album, title, genre and the spoken query. */
@@ -807,6 +820,14 @@ public class PlaybackService extends MediaBrowserService {
             ensureForeground(); // started with startForegroundService: must promote even if the key isn't Play
             if (k != null) session.getController().dispatchMediaButtonEvent(k);
             main.postDelayed(this::nothingPlays, 3000);
+        } else if (BT_CONNECTED.equals(action)) {
+            ensureForeground();
+            // a moment for the car or headset to take the audio route before we start
+            main.postDelayed(() -> {
+                if (state == PlaybackState.STATE_PLAYING) return;
+                if ("1".equals(Native.setting("play_on_bt"))) callback.onPlay();
+                else nothingPlays();
+            }, 1500);
         } else if (PLAY_ITEM.equals(action)) {
             String item = intent.getStringExtra("id");
             if (RESUME.equals(item) || item == null) callback.onPlay();
@@ -818,8 +839,26 @@ public class PlaybackService extends MediaBrowserService {
         return START_NOT_STICKY;
     }
 
+    /** The lists name every song and its file, so they're for this app, the system's (Android Auto, Bluetooth, Assistant,
+     *  the media controls) and apps that may read the music anyway. Android has checked that pkg is uid's. */
+    private boolean mayBrowse(String pkg, int uid) {
+        if (uid == android.os.Process.myUid() || uid == android.os.Process.SYSTEM_UID) return true;
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            return "com.google.android.projection.gearhead".equals(pkg)
+                || (pm.getApplicationInfo(pkg, 0).flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                || pm.checkPermission(android.Manifest.permission.READ_MEDIA_AUDIO, pkg) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+
     @Override
     public BrowserRoot onGetRoot(String pkg, int uid, Bundle hints) {
+        if (!mayBrowse(pkg, uid)) {
+            Log.w(TAG, "browsing refused to " + pkg);
+            return null;
+        }
         if ("com.google.android.projection.gearhead".equals(pkg) && "1".equals(Native.setting("play_on_car"))) {
             main.postDelayed(() -> {
                 if (state != PlaybackState.STATE_PLAYING) callback.onPlay();

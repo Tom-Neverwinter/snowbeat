@@ -40,10 +40,10 @@ pub fn open(path: &Path) -> Result<OpenedCustom, String> {
         if let Ok(s) = d.decode_adts(&f)
             && !s.is_empty()
         {
-            let (rate, per) = (s.sample_rate(), s.len() / s.channels().max(1));
+            let (rate, per) = (s.sample_rate(), s.len()); // `len` is per channel
             let ch = wav_order(&s, &mut Vec::new());
             let frames = Some(offsets.len() as u64 * per as u64);
-            let dec = AdtsDec { src, offsets, next: 0, dec: None, per, skip: 0, rate, ch };
+            let dec = AdtsDec { src, offsets, next: 0, dec: None, warm: probe, per, skip: 0, rate, ch };
             return Ok(OpenedCustom { dec: Box::new(dec), rate, frames, tags });
         }
     }
@@ -98,6 +98,8 @@ fn read_frame(src: &mut BufReader<File>, off: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// A decoded AAC block in WAV channel order (AAC's own starts with the centre), into `out`; returns its channel count.
+/// The count alone tells the player where each channel goes, so layouts it would mistake for another get silent channels
+/// or a split back centre: 2.1, 3.1 and 4.1 become 5.1; 4.0 becomes 5.0; 6.0 becomes 6.1; 7.0 becomes 7.1.
 pub fn wav_order(s: &Samples, out: &mut Vec<f32>) -> usize {
     use Speaker::*;
     let (x, ch) = (s.interleaved(), s.channels());
@@ -106,7 +108,15 @@ pub fn wav_order(s: &Samples, out: &mut Vec<f32>) -> usize {
         out.extend_from_slice(x);
         return ch;
     };
+    let has = |w: Speaker| speakers.contains(&w);
+    // the standard's "7.1" has two more speakers in front, but ffmpeg writes ordinary 7.1 under that number (and reads it
+    // so): its "centre" pair is the front, its surrounds the backs, its outer front pair the sides
+    let ordinary = ch == 8 && has(FrontLeftCenter) && has(SurroundLeft);
     let rank = |s: &Speaker| match s {
+        FrontLeftCenter if ordinary => 0,
+        FrontRightCenter if ordinary => 1,
+        FrontLeft if ordinary => 11,
+        FrontRight if ordinary => 12,
         FrontLeft => 0,
         FrontRight => 1,
         FrontCenter => 2,
@@ -118,29 +128,50 @@ pub fn wav_order(s: &Samples, out: &mut Vec<f32>) -> usize {
         RearCenter => 8,
         SurroundLeft | SideSurroundLeft => 9,
         SurroundRight | SideSurroundRight => 10,
-        _ => 11,
+        _ => 13,
     };
     let mut order: Vec<usize> = (0..ch).collect();
     order.sort_by_key(|&i| rank(&speakers[i]));
-    // 4.0 is front three and one behind, where a WAV's four are two and two: the back one goes to both sides (5.0)
-    let back = (ch == 4 && speakers[order[3]] == RearCenter).then(|| order[3]);
-    for f in x.chunks_exact(ch) {
-        match back {
-            Some(b) => {
-                let half = f[b] * std::f32::consts::FRAC_1_SQRT_2;
-                out.extend([f[order[0]], f[order[1]], f[order[2]], half, half]);
-            }
-            None => out.extend(order.iter().map(|&i| f[i])),
+    let (lfe, back) = (has(LowFrequency), has(RearCenter));
+    if !(back && ch == 4 || lfe && ch < 6 || !lfe && (ch == 6 && back || ch == 7)) {
+        for f in x.chunks_exact(ch) {
+            out.extend(order.iter().map(|&i| f[i]));
         }
+        return ch;
     }
-    if back.is_some() { 5 } else { ch }
+    // where each output channel comes from (nowhere: silent), and how loud
+    let at = |w: Speaker| speakers.iter().position(|s| *s == w);
+    let mut from: Vec<(Option<usize>, f32)> = [FrontLeft, FrontRight, FrontCenter, LowFrequency].map(|w| (at(w), 1.0)).into();
+    match ch {
+        ..6 if back => {
+            if !lfe {
+                from.pop();
+            }
+            from.extend([(at(RearCenter), std::f32::consts::FRAC_1_SQRT_2); 2]);
+        }
+        ..6 => {
+            let mut rest = order.iter().filter(|&&i| rank(&speakers[i]) > 3);
+            from.extend([(rest.next().copied(), 1.0), (rest.next().copied(), 1.0)]);
+        }
+        _ => from.extend(order[3..].iter().map(|&i| (Some(i), 1.0))),
+    }
+    for f in x.chunks_exact(ch) {
+        out.extend(from.iter().map(|&(i, g)| i.map_or(0.0, |i| f[i] * g)));
+    }
+    from.len()
 }
+
+/// Blocks decoded and thrown away before a seek's target, by the decoder that was already playing: an HE-AAC decoder
+/// needs the last block for its treble, and one that starts anew has none at all until the file repeats its settings.
+pub const PREROLL: usize = 4;
 
 struct AdtsDec {
     src: BufReader<File>,
     offsets: Vec<u64>,
     next: usize,
     dec: Option<aac_decoder::Decoder>,
+    /// The decoder `open` tried the file with: it knows the stream's settings, for a seek before anything has played.
+    warm: Option<aac_decoder::Decoder>,
     /// Output samples per channel in each frame.
     per: usize,
     skip: usize,
@@ -158,14 +189,19 @@ impl AdtsDec {
             let bytes = read_frame(&mut self.src, o).ok()?;
             let Ok(f) = Frame::parse(&bytes) else { continue };
             let dec = self.dec.get_or_insert_with(|| aac_decoder::Decoder::from_adts(f.header()));
-            // a corrupt frame: skip it
-            let Ok(s) = dec.decode_adts(&f) else { continue };
-            if s.is_empty() {
-                continue;
-            }
             let mut x = Vec::new();
-            let ch = wav_order(&s, &mut x);
-            x.drain(..(std::mem::take(&mut self.skip) * ch).min(x.len()));
+            let ch = match dec.decode_adts(&f) {
+                Ok(s) if s.is_empty() => continue,
+                Ok(s) => wav_order(&s, &mut x),
+                // a corrupt frame is silent for its length: left out, all that follows would come too early
+                Err(_) => {
+                    x.resize(self.per * self.ch, 0.0);
+                    self.ch
+                }
+            };
+            let drop = self.skip.min(x.len() / ch);
+            self.skip -= drop;
+            x.drain(..drop * ch);
             if !x.is_empty() {
                 return Some((x, ch));
             }
@@ -196,9 +232,9 @@ impl FormatDecoder for AdtsDec {
 
     fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
         let target = (ms * self.rate as u64 / 1000) as usize;
-        self.next = (target / self.per).min(self.offsets.len());
+        self.next = (target / self.per).min(self.offsets.len()).saturating_sub(PREROLL);
         self.skip = target - self.next * self.per;
-        self.dec = None; // a fresh decoder for the new place
+        self.dec = if self.next == 0 { None } else { self.dec.take().or(self.warm.take()) };
         Ok(())
     }
 }

@@ -132,6 +132,8 @@ impl CoreContext {
             {
                 eprintln!("restore: logins not kept: {e}");
             }
+            // the library it replaces is kept beside it (one), should the backup turn out to be the wrong one
+            let _ = std::fs::rename(&db_path, data_dir.join("library-before-restore.sqlite"));
             for ext in ["sqlite-wal", "sqlite-shm"] {
                 let _ = std::fs::remove_file(db_path.with_extension(ext));
             }
@@ -758,8 +760,8 @@ impl CoreContext {
                         direct += 1;
                         continue;
                     }
-                    let _ = std::fs::remove_file(&tmp);
                 }
+                let _ = std::fs::remove_file(&tmp); // half of one too, when the disk is full
                 let _ = std::fs::create_dir_all(&stage);
                 // a name of its own: an earlier batch's unfinished copies may still be here (see `unfinished_tag_writes`)
                 let tmp = stage.join(format!("{batch}-{}.bin", staged.len()));
@@ -6736,7 +6738,7 @@ impl PlayerApp {
                         self.save_setting("pause_at_zero", if zero { "1" } else { "0" });
                     }
                     for (key, label) in [
-                        ("play_on_headset", "Play when a wired headset is plugged in"),
+                        ("play_on_headset", "Play when a wired headset is plugged in (until about a minute after a pause: then Android stops the player)"),
                         ("play_on_bt", "Play when Bluetooth audio connects (car, headphones, speaker)"),
                         ("play_on_car", "Play when Android Auto connects"),
                         (
@@ -6755,6 +6757,9 @@ impl PlayerApp {
                         let mut on = self.ensure_lib().and_then(|l| l.get_setting(key)).is_some_and(|v| v == "1");
                         if ui.checkbox(&mut on, label).changed() {
                             self.save_setting(key, if on { "1" } else { "0" });
+                            if key == "play_on_bt" {
+                                self.core.platform_call("playOnBluetooth", if on { "1" } else { "0" }.to_string());
+                            }
                             // both need "Display over other apps"; Android shows its page if it isn't allowed yet
                             if on && (key == "lock_popup" || key == "float_remote") {
                                 self.core.platform_call("requestOverlay", String::new());
@@ -7966,6 +7971,8 @@ impl PlayerApp {
                 *self.core.music_dir.lock().unwrap() = pt;
                 let saved = self.music_dir_edit.trim().to_string();
                 self.save_setting("music_dir", &saved);
+                let core = Arc::clone(&self.core);
+                std::thread::spawn(move || core.apply_share()); // it shares the music folder: the new one from now on
                 if do_rebuild {
                     self.core.trigger_rebuild();
                 } else {

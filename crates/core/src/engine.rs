@@ -369,8 +369,10 @@ impl Engine {
     /// Opens the output again in this sample format (an Android `AudioFormat` encoding, 0 = float): bit-perfect USB
     /// was set (or cleared) for the playing rate.
     pub fn reopen_output(&self, format: i32) {
-        self.sh.out_fmt.store(format, Relaxed);
-        self.sh.lost.store(true, Relaxed);
+        // from float to float there's nothing to reopen
+        if self.sh.out_fmt.swap(format, Relaxed) != format || format != 0 {
+            self.sh.lost.store(true, Relaxed);
+        }
         self.sh.fmt_gen.fetch_add(1, Relaxed);
     }
 
@@ -622,6 +624,9 @@ struct Run {
     ab: Option<(String, u64, u64)>,
     /// A song's saved end marker: the song it's for, and where it ends, ms.
     end_mark: Option<(String, u64)>,
+    /// The song Stop ended: counted as played once something else starts, not if Play goes on with it (it was counted
+    /// and scrobbled twice).
+    unfinished: Option<TrackOutcome>,
     gapless: bool,
     skip_silence: bool,
     stop_after_current: bool,
@@ -692,6 +697,7 @@ impl Run {
             stop_after_songs: 0,
             ab: None,
             end_mark: None,
+            unfinished: None,
             gapless: true,
             skip_silence: false,
             stop_after_current: false,
@@ -798,18 +804,13 @@ impl Run {
     }
 
     fn emit_outcome(&self, manual_skip: bool) {
-        if self.state == State::Stopped {
-            return;
-        }
+        self.sh.outcomes.lock().unwrap().extend(self.outcome(manual_skip));
+    }
+
+    fn outcome(&self, manual_skip: bool) -> Option<TrackOutcome> {
         let cur = snapshot(&self.sh);
-        if !cur.path.is_empty() && cur.pos_ms > 0 {
-            self.sh.outcomes.lock().unwrap().push(TrackOutcome {
-                path: cur.path,
-                played_ms: cur.pos_ms,
-                dur_ms: cur.dur_ms,
-                manual_skip,
-            });
-        }
+        (self.state != State::Stopped && !cur.path.is_empty() && cur.pos_ms > 0)
+            .then_some(TrackOutcome { path: cur.path, played_ms: cur.pos_ms, dur_ms: cur.dur_ms, manual_skip })
     }
 
     fn run(mut self, rx: Receiver<Cmd>) {
@@ -899,6 +900,10 @@ impl Run {
         if matches!(c, Cmd::Queue(..) | Cmd::QueueMode { .. } | Cmd::JumpTo(_) | Cmd::Next | Cmd::Prev | Cmd::Stop | Cmd::RestorePrevious) {
             self.repeat_left = 0; // a skip or a new queue ends "repeat this song N times"
         }
+        if matches!(c, Cmd::Queue(..) | Cmd::QueueMode { .. } | Cmd::JumpTo(_) | Cmd::Next | Cmd::Prev | Cmd::Play | Cmd::RestorePrevious) {
+            // an old error says nothing about this try: the Android service took it for one and let go of the audio focus
+            self.sh.status.lock().unwrap().error.clear();
+        }
         match c {
             Cmd::Queue(q, i) => {
                 self.emit_outcome(true);
@@ -942,8 +947,9 @@ impl Run {
                     self.play_next_at = None;
                     self.album_gain = album;
                     self.sync_queue_mirror();
-                    self.start(index.min(self.queue.len().saturating_sub(1)));
-                    if pos > 0 && self.state != State::Stopped {
+                    let i = index.min(self.queue.len().saturating_sub(1));
+                    self.start(i);
+                    if pos > 0 && self.state != State::Stopped && self.index == i {
                         self.seek(pos);
                     }
                 }
@@ -1013,7 +1019,8 @@ impl Run {
                 }
                 // no duplicates: a song already queued moves instead; the playing one stays put
                 if let Some(j) = self.queue.iter().position(|q| *q == path) {
-                    if j == self.index && self.state != State::Stopped {
+                    // (stopped, too: Play goes on with it where it was left)
+                    if j == self.index {
                         return;
                     }
                     self.queue.remove(j);
@@ -1203,8 +1210,11 @@ impl Run {
                 }
                 State::Stopped if !self.queue.is_empty() => {
                     let resume_ms = self.sh.status.lock().unwrap().base_ms;
-                    self.start(self.index);
-                    if resume_ms > 0 {
+                    self.unfinished = None; // it goes on: counted when it ends
+                    let i = self.index;
+                    self.start(i);
+                    // not in the song after it, if this one won't open any more
+                    if resume_ms > 0 && self.index == i {
                         self.seek(resume_ms);
                     }
                 }
@@ -1212,7 +1222,9 @@ impl Run {
             },
             Cmd::Pause => self.pause(),
             Cmd::Stop => {
-                self.emit_outcome(false);
+                if self.state != State::Stopped {
+                    self.unfinished = self.outcome(false);
+                }
                 if self.smooth_fade {
                     self.fade_out(self.pause_fade_ms);
                 }
@@ -1313,11 +1325,13 @@ impl Run {
         self.emit_outcome(false);
         match self.next_auto_index(self.index) {
             Some(n) => {
+                // the same song again (repeat): it ends there again
+                self.end_mark = self.queue.get(n).filter(|p| p.to_string_lossy() == path).map(|_| (path, at));
                 self.used_repeat(n);
                 self.skip_to(n);
                 self.song_started();
             }
-            None => self.stop_at_end(String::new()),
+            None => self.queue_over(),
         }
         None
     }
@@ -1332,6 +1346,22 @@ impl Run {
             self.next.clear();
             self.seek(at);
         }
+    }
+
+    /// The last song has ended: stops, and says so (the app may go on with a mix), unless the sleep timer asked for it.
+    fn queue_over(&mut self) {
+        let ran_out = !self.stop_after_current;
+        self.stop_at_end(String::new());
+        if ran_out {
+            self.queue_ended();
+        }
+    }
+
+    fn queue_ended(&self) {
+        let mut s = self.sh.status.lock().unwrap();
+        s.queue_ended += 1;
+        s.seq += 1;
+        self.sh.cv.notify_all();
     }
 
     /// Stops after the last song played to its end: Play starts it again from the top, not at its end.
@@ -1395,6 +1425,7 @@ impl Run {
     }
 
     fn start_with(&mut self, mut i: usize, mut tail: Vec<f32>) {
+        self.sh.outcomes.lock().unwrap().extend(self.unfinished.take());
         self.resume_at = None;
         (self.stretch, self.pitch_rs) = (None, None);
         self.dec = None;
@@ -1402,8 +1433,12 @@ impl Run {
         self.hold.clear();
         self.next.clear();
         let mut err = String::new();
+        let mut failed = 0;
         let d = loop {
-            let Some(p) = self.queue.get(i) else {
+            if i >= self.queue.len() && self.repeat == Repeat::All && failed < self.queue.len() {
+                i = 0; // the last songs won't open: round again
+            }
+            let Some(p) = self.queue.get(i).filter(|_| failed < self.queue.len()) else {
                 self.index = self.queue.len().saturating_sub(1).min(i);
                 return self.stop_at_end(err);
             };
@@ -1413,6 +1448,7 @@ impl Run {
                     log(&e);
                     err = e;
                     i += 1;
+                    failed += 1;
                 }
             }
         };
@@ -1439,6 +1475,9 @@ impl Run {
                 // what the output holds is the old song: a fresh output drops it (the blend would be seconds ahead)
                 tail.clear();
                 self.restart_out();
+                if self.out.is_none() {
+                    return; // and stopped, with the reason
+                }
             } else {
                 let _ = o.play();
             }
@@ -1503,6 +1542,7 @@ impl Run {
             if self.out.as_ref().is_some_and(|o| o.holds > 0) {
                 // it goes with seconds of audio in it: decode those again, from what was last heard
                 self.catch_up();
+                self.out = None; // also one that waits to start, which a seek would keep
                 self.seek(snapshot(&self.sh).pos_ms);
                 if self.state == State::Stopped {
                     return;
@@ -1606,15 +1646,11 @@ impl Run {
                 self.used_repeat(next_i);
                 self.start(next_i);
                 self.song_started();
-            } else {
-                let ran_out = !self.stop_after_current;
-                self.stop_at_end(String::new());
-                if ran_out {
-                    let mut s = self.sh.status.lock().unwrap();
-                    s.queue_ended += 1;
-                    s.seq += 1;
-                    self.sh.cv.notify_all();
+                if self.state == State::Stopped {
+                    self.queue_ended(); // the songs that were left won't open
                 }
+            } else {
+                self.queue_over();
             }
         }
     }
@@ -1933,7 +1969,12 @@ impl Run {
         }
     }
 
-    fn seek(&mut self, ms: u64) {
+    fn seek(&mut self, mut ms: u64) {
+        // some formats refuse a place past the end, and the song would start over
+        let dur = self.sh.status.lock().unwrap().dur_ms;
+        if dur > 0 {
+            ms = ms.min(dur - 1);
+        }
         self.resume_at = None;
         (self.stretch, self.pitch_rs) = (None, None);
         if self.queue.is_empty() || self.index >= self.queue.len() {
@@ -2099,9 +2140,7 @@ impl Run {
         s.album_gain = self.album_gain;
         s.applied_gain_db = gain_db;
         s.rate = self.out.as_ref().map_or(0, |o| o.rate);
-        if !err.is_empty() {
-            s.error = err;
-        }
+        s.error = err;
         s.seq += 1;
         self.sh.cv.notify_all();
     }
@@ -2286,7 +2325,6 @@ fn open_out(sh: &Arc<Shared>, rate: u32, _ch: usize) -> Result<Out, String> {
     {
         let mut dsp = sh.dsp.lock().unwrap();
         dsp.set_rate(rate);
-        dsp.set_full_scale(sh.out_fmt.load(Relaxed) != 0);
     }
     use ndk::audio::*;
     let try_open = |perf: AudioPerformanceMode, start: bool| -> Result<AudioStream, String> {
@@ -2520,7 +2558,7 @@ mod tests {
         dsp.process(&mut pcm);
         let _ = std::fs::remove_file(p);
         let left: Vec<f64> = pcm.iter().step_by(2).skip(44_100).take(10_000).map(|x| *x as f64).collect();
-        assert!(left.iter().all(|x| x.abs() <= 0.96));
+        assert!(left.iter().all(|x| x.abs() <= 1.0));
         let (mut a, mut b) = (0.0, 0.0);
         for (i, x) in left.iter().enumerate() {
             a += x * (w * i as f64).sin() / 5_000.0;
@@ -2530,6 +2568,44 @@ mod tests {
         let distortion = (rest / (a * a + b * b)).sqrt();
         println!("distortion {:.2}%", distortion * 100.0);
         assert!(distortion < 0.02, "{distortion}"); // clipped first, it was 0.23
+    }
+
+    /// For `tools/spectrum_test.py`: plays songs into files instead of a loudspeaker, through everything the output gets:
+    /// decoder, gain, in-app resampler, equalizer, limiter. Each line of the file RENDER is
+    /// `song|out.f32|output rate, 0 for the song's own|gain in dB|equalizer setting or nothing`. SECONDS: no more than
+    /// that of each.
+    #[test]
+    #[ignore]
+    fn render() {
+        for line in std::fs::read_to_string(std::env::var("RENDER").expect("RENDER=<list of songs>")).unwrap().lines() {
+            let f: Vec<&str> = line.split('|').collect();
+            let mut run = Run::new(Arc::new(Shared::default()));
+            let dec = Decoder::open(std::path::Path::new(f[0])).unwrap();
+            let own = dec.rate;
+            let rate = Some(f[2].parse().unwrap()).filter(|&r: &u32| r > 0).unwrap_or(own);
+            run.dec = Some(dec);
+            run.resamp = (rate != own).then(|| StereoResampler::new(own, rate));
+            run.cur_gain = 10f32.powf(f[3].parse::<f32>().unwrap() / 20.0);
+            let sh = run.sh.clone();
+            sh.out_ch.store(2, Relaxed);
+            {
+                let mut dsp = sh.dsp.lock().unwrap();
+                dsp.set_rate(rate);
+                dsp.set(crate::dsp::EqSettings::parse(f[4]));
+            }
+            let most = std::env::var("SECONDS").map_or(usize::MAX, |s| s.parse::<usize>().unwrap() * rate as usize * 8);
+            let mut out: Vec<u8> = Vec::new();
+            while out.len() < most
+                && let Some(pcm) = run.decode_next_scaled()
+            {
+                sh.buf.lock().unwrap().extend(&pcm);
+                let mut o = vec![0f32; pcm.len()];
+                o.chunks_mut(962).for_each(|part| fill(&sh, part)); // an output's odd-sized helpings
+                out.extend(o.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            std::fs::write(f[1], out).unwrap();
+            println!("rendered {} {rate}", f[1]);
+        }
     }
 
     /// Songs with no audio in them, on repeat: the player stops, rather than starting them over without end. (With
@@ -2546,6 +2622,58 @@ mod tests {
             assert!(st.state == State::Stopped && !st.error.is_empty(), "{repeat:?}: {:?} {}", st.state, st.error);
         }
         let _ = std::fs::remove_file(empty);
+    }
+
+    /// Stop keeps the place for Play, so the song is counted when something else starts, not at Stop and at its end; the
+    /// restored song isn't swapped for the next one by "Play next" on it; a seek past the end stays in the song.
+    #[test]
+    fn stop_counts_a_song_once_and_play_goes_on_with_it() {
+        let songs = [write_wav("stop-a", &[0; 88_200]), write_wav("stop-b", &[0; 88_200])];
+        let mut run = Run::new(Arc::new(Shared::default()));
+        run.queue = songs.to_vec();
+        let playing = |run: &mut Run| {
+            run.state = State::Playing;
+            run.dec = Some(Decoder::open(&songs[0]).unwrap());
+            let mut s = run.sh.status.lock().unwrap();
+            (s.state, s.rate, s.path, s.dur_ms, s.base_ms) = (State::Playing, 44_100, songs[0].to_string_lossy().into(), 1_000, 600);
+        };
+        playing(&mut run);
+        run.handle(Cmd::Stop);
+        assert!(run.sh.outcomes.lock().unwrap().is_empty() && run.unfinished.is_some());
+        run.handle(Cmd::Enqueue { path: songs[0].clone(), play_next: true });
+        assert_eq!((run.index, &run.queue), (0, &songs.to_vec()));
+        run.handle(Cmd::JumpTo(1)); // something else (with or without an output device here)
+        assert_eq!(run.sh.outcomes.lock().unwrap().len(), 1);
+        run.out = None;
+        run.sh.played.store(0, Relaxed);
+        playing(&mut run);
+        run.index = 0;
+        run.dec_index = 0;
+        run.seek(5_000);
+        assert_eq!(run.sh.status.lock().unwrap().base_ms, 999);
+        songs.iter().for_each(|p| drop(std::fs::remove_file(p)));
+    }
+
+    /// Repeat all, and the last songs are gone: round to the first one that opens, not a stop.
+    #[test]
+    fn repeat_all_goes_round_past_missing_songs() {
+        let ok = write_wav("round", &[0; 8_820]);
+        let gone = PathBuf::from("/nowhere/gone.wav");
+        for (repeat, at) in [(Repeat::All, 0), (Repeat::Off, 2)] {
+            let mut run = Run::new(Arc::new(Shared::default()));
+            run.repeat = repeat;
+            run.queue = vec![ok.clone(), gone.clone(), gone.clone()];
+            run.start(1);
+            // without an output device it stops, but at the song it had opened
+            let opened = run.sh.status.lock().unwrap().error.is_empty() || run.state == State::Playing || run.index == at;
+            assert!(opened && run.index == at, "{repeat:?}: {}", run.index);
+        }
+        let mut run = Run::new(Arc::new(Shared::default()));
+        run.repeat = Repeat::All;
+        run.queue = vec![gone.clone(); 3];
+        run.start(0); // ends
+        assert!(run.state == State::Stopped);
+        let _ = std::fs::remove_file(ok);
     }
 
     /// The same with silence in the files, and "Skip silence" on, which throws all of it away.

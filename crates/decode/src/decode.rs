@@ -1084,12 +1084,12 @@ impl Decoder {
                         if pkt.track_id() != *track {
                             continue;
                         }
-                        // a corrupt packet: skip it
-                        let Ok(s) = dec.decode(pkt.buf()) else { continue };
-                        if s.is_empty() {
-                            continue;
+                        match dec.decode(pkt.buf()) {
+                            Ok(s) if s.is_empty() => continue,
+                            Ok(s) => *ch = crate::adts::wav_order(&s, block),
+                            // a corrupt packet is silent, as long as the one before: left out, the rest would come too early
+                            Err(_) => block.fill(0.0),
                         }
-                        *ch = crate::adts::wav_order(&s, block);
                     }
                     (&block[..], *ch)
                 }
@@ -1130,6 +1130,7 @@ impl Decoder {
                 dec.reset();
                 let d = s.required_ts.saturating_sub(s.actual_ts);
                 self.skip = tb.map_or(d, |tb| d * tb.numer as u64 * self.rate as u64 / tb.denom as u64) as usize;
+                self.skip += gapless_lead.saturating_sub((lead_ms * self.rate as u64 / 1000) as usize); // the part of a ms
                 if let Some(total_valid) = self.tags.gapless_valid {
                     let target_frames = (ms * self.rate as u64) / 1000;
                     self.remaining_valid = Some(total_valid.saturating_sub(target_frames));
@@ -1152,12 +1153,16 @@ impl Decoder {
             Inner::Aac(st) => {
                 let lead_ms = (st.gapless_lead as u64 * 1000) / self.rate.max(1) as u64;
                 let adj_ms = ms + lead_ms;
-                let time = Time::new(adj_ms / 1000, (adj_ms % 1000) as f64 / 1000.0);
+                // a little early (see PREROLL; blocks have 1024 samples, HE-AAC's 2048)
+                let early_ms = adj_ms.saturating_sub(crate::adts::PREROLL as u64 * 2_048_000 / self.rate.max(1) as u64);
+                let time = Time::new(early_ms / 1000, (early_ms % 1000) as f64 / 1000.0);
                 let s = st.fmt.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(st.track) }).map_err(|e| e.to_string())?;
-                st.dec = aac_decoder_for(&st.config)?;
+                if s.actual_ts == 0 {
+                    st.dec = aac_decoder_for(&st.config)?;
+                }
                 st.first = false;
-                let d = s.required_ts.saturating_sub(s.actual_ts);
-                self.skip = st.tb.map_or(d, |tb| d * tb.numer as u64 * self.rate as u64 / tb.denom as u64) as usize;
+                let at = st.tb.map_or(s.actual_ts, |tb| s.actual_ts * tb.numer as u64 * self.rate as u64 / tb.denom as u64);
+                self.skip = (ms * self.rate as u64 / 1000 + st.gapless_lead as u64).saturating_sub(at) as usize;
                 if let Some(total_valid) = self.tags.gapless_valid {
                     self.remaining_valid = Some(total_valid.saturating_sub(ms * self.rate as u64 / 1000));
                 }

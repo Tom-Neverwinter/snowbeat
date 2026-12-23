@@ -271,6 +271,12 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /** The setting "Play when Bluetooth audio connects": "1" on, "0" off. */
+    public void playOnBluetooth(String on) {
+        BluetoothReceiver.enable(this, "1".equals(on));
+        if ("1".equals(on)) requestBluetooth("");
+    }
+
     public void requestOverlay(String unused) {
         runOnUiThread(() -> {
             if (android.provider.Settings.canDrawOverlays(this)) return;

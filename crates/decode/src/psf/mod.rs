@@ -98,7 +98,8 @@ fn load(psx: &mut Psx, path: &Path, depth: u32, refresh: &mut Option<u32>) -> Re
         }
     }
     let dir = path.parent().unwrap_or(Path::new("."));
-    let lib = |name: &str| dir.join(name.replace('\\', "/"));
+    // beside the file or below it; never `//computer/share`, where Windows would sign in to a stranger's computer
+    let lib = |name: &str| dir.join(name.replace('\\', "/").trim_start_matches('/'));
     if let Some(name) = f.tags.get("_lib") {
         regs = load(psx, &lib(name), depth + 1, refresh)?;
     }

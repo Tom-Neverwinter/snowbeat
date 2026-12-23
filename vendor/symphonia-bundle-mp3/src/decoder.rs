@@ -77,8 +77,11 @@ impl MpaDecoder {
         else {
             // Ensure the packet contains an audio frame with the same signal specification as the
             // buffer.
-            //
-            // TODO: Is it worth it to support changing signal specifications?
+            // Snowbeat patch: joined files can go from mono to stereo: a new buffer, or the rest would be silent. A new
+            // rate stays refused, as the player couldn't follow it.
+            if self.buf.spec().rate == header.spec().rate && self.buf.spec() != &header.spec() {
+                self.buf = AudioBuffer::new(1152, header.spec());
+            }
             if self.buf.spec() != &header.spec() {
                 return decode_error("mpa: invalid audio buffer signal spec for packet");
             }

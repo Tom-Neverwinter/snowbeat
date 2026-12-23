@@ -78,11 +78,14 @@ pub fn write_m3u8_lines(out_path: &Path, lines: &[M3uLine]) -> Result<(), String
         } else {
             format!("{artist} - {title}")
         };
-        s.push_str(&format!("#EXTINF:{secs},{label}\n"));
-        let rel = path
+        s.push_str(&format!("#EXTINF:{secs},{}\n", label.replace(['\r', '\n'], " ")));
+        let mut rel = path
             .strip_prefix(base)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        if rel.starts_with('#') {
+            rel.insert_str(0, "./"); // a line that starts with # is a comment: the song was lost at the next edit
+        }
         s.push_str(&rel);
         s.push('\n');
     }
@@ -145,7 +148,8 @@ fn parse_xspf(text: &str) -> Vec<String> {
         let Some(end) = after.find("</location>") else { break };
         let loc = xml_unescape(after[..end].trim());
         if !loc.is_empty() {
-            out.push(loc);
+            // relative places are written %20 too; `file://` ones are decoded when they're looked up
+            out.push(if loc.contains("://") { loc } else { percent_decode(&loc) });
         }
         rest = &after[end + 11..];
     }
@@ -153,11 +157,11 @@ fn parse_xspf(text: &str) -> Vec<String> {
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&") // last: "&amp;lt;" is the text "&lt;"
 }
 
 fn percent_decode(s: &str) -> String {
@@ -195,15 +199,20 @@ fn resolve_entry(raw: &str, base_dir: &Path, known_by_filename: &ByName) -> Opti
         s = percent_decode(stripped);
     }
 
-    let direct = PathBuf::from(&s);
-    if direct.is_file() {
-        return Some(direct);
-    }
-
     let norm = s.replace('\\', "/");
-    let joined = base_dir.join(&norm);
-    if joined.is_file() {
-        return Some(joined);
+    // Windows signs in to whatever computer a `\\computer\share` path names, so a downloaded playlist mustn't be able to
+    // send it anywhere: only to the computer the playlist itself is on
+    let host = |p: &str| p.strip_prefix("//").map(|r| r.split('/').next().unwrap_or("").to_ascii_lowercase());
+    let elsewhere = host(&norm).is_some_and(|h| host(&base_dir.to_string_lossy().replace('\\', "/")) != Some(h));
+    if !elsewhere {
+        let direct = PathBuf::from(&s);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let joined = base_dir.join(&norm);
+        if joined.is_file() {
+            return Some(joined);
+        }
     }
 
     // Fallback for PC playlists synced to Android: match by filename against the indexed SQLite library
@@ -214,4 +223,33 @@ fn resolve_entry(raw: &str, base_dir: &Path, known_by_filename: &ByName) -> Opti
         p.rsplit('/').zip(norm.rsplit('/')).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count()
     };
     known_by_filename.get(&fname)?.iter().rev().max_by_key(|p| alike(p)).map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_names_and_foreign_places() {
+        let dir = std::env::temp_dir().join(format!("player-plodd-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("#1s")).unwrap();
+        for f in ["#1s/a.mp3", "My Song.mp3"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        // a folder whose name starts with #, and a title with a line break
+        let pl = dir.join("p.m3u8");
+        write_m3u8(&pl, &[(dir.join("#1s/a.mp3"), "one\ntwo".into(), "x".into(), 1_000)]).unwrap();
+        let none = ByName::default();
+        let got = playlist_entries(&pl, &none).unwrap();
+        assert!(got.len() == 1 && got[0].1.as_ref().is_some_and(|p| p.is_file()), "{got:?}");
+        // XSPF: %20 in a relative place
+        let x = dir.join("p.xspf");
+        std::fs::write(&x, "<location>My%20Song.mp3</location>").unwrap();
+        assert!(playlist_entries(&x, &none).unwrap()[0].1.is_some());
+        // another computer isn't asked (this one's own share is there, and would be found)
+        for raw in ["\\\\localhost\\C$\\Windows\\win.ini", "file:////localhost/C$/Windows/win.ini", "file:///%5C%5Clocalhost/C$/Windows/win.ini"] {
+            assert_eq!(resolve_entry(raw, &dir, &none), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -262,6 +262,9 @@ impl Smb {
                 }
                 p += next;
             }
+            if out.len() > 100_000 {
+                break; // a server that never says it's done
+            }
         }
         Ok(out)
     }
@@ -300,6 +303,9 @@ impl Smb {
             }
             out.write_all(data).map_err(|e| e.to_string())?;
             at += data.len() as u64;
+        }
+        if at < size {
+            return Err(format!("only {at} of {size} bytes came")); // half a song isn't kept
         }
         Ok(at)
     }

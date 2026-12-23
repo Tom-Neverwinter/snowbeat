@@ -257,7 +257,18 @@ fn can_write(ctx: &Ctx) -> bool {
     ctx.cfg.write && !ctx.cfg.password.is_empty()
 }
 
+/// Whether a request is meant for this device, by its Host: an address, or a name on the home network. A web page can make
+/// its own name point here (DNS rebinding) and read what the browser gets, but it can't change that name.
+fn for_us(host: Option<&str>) -> bool {
+    let Some(h) = host.map(str::trim) else { return true };
+    let name = if h.starts_with('[') { return true } else { h.split(':').next().unwrap_or("").trim_end_matches('.').to_ascii_lowercase() };
+    !name.contains('.') || name.parse::<Ipv4Addr>().is_ok() || [".local", ".lan", ".home", ".internal", ".home.arpa"].iter().any(|s| name.ends_with(s))
+}
+
 fn handle(ctx: &Ctx, req: &Req, body: &mut Body, resp: &mut Resp) -> io::Result<()> {
+    if ctx.cfg.password.is_empty() && !for_us(req.h("host")) {
+        return resp.status("403 Forbidden");
+    }
     let p = req.path.as_str();
     // DLNA devices never send a password: the description and browse service stay open only without one
     if let Some(rest) = p.strip_prefix("/dlna/") {
@@ -295,7 +306,10 @@ fn handle(ctx: &Ctx, req: &Req, body: &mut Body, resp: &mut Resp) -> io::Result<
             }
             let existed = full.exists();
             // keeps the extension: Android only lets apps create files in Music/ that look like music
-            let tmp = full.with_file_name(format!(".part-{}", full.file_name().and_then(|n| n.to_str()).unwrap_or("upload")));
+            // and its own for each upload: a retry of one that hangs mustn't write into the same file
+            static UPLOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = full.with_file_name(format!(".part{n}-{}", full.file_name().and_then(|n| n.to_str()).unwrap_or("upload")));
             let res = File::create(&tmp).and_then(|mut f| io::copy(body, &mut f)).and_then(|_| fs::rename(&tmp, &full));
             match res {
                 Ok(()) => resp.status(if existed { "204 No Content" } else { "201 Created" }),
@@ -877,7 +891,9 @@ mod tests {
     }
 
     fn setup(write: bool, password: &str) -> (PathBuf, Share) {
-        let root = std::env::temp_dir().join(format!("snowbeat-share-{write}")); // reused (and cleared) every run
+        // reused (and cleared) every run, one for each test: they run side by side
+        static TESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!("snowbeat-share-{}", TESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("Album One")).unwrap();
         fs::write(root.join("Album One/01 Song.mp3"), b"0123456789").unwrap();
@@ -895,6 +911,11 @@ mod tests {
         assert!(r.contains("Content-Range: bytes 2-5/10") && r.ends_with("2345"), "{r}");
         let r = http(p, "PROPFIND /Album%20One/ HTTP/1.1\r\nDepth: 1\r\nConnection: close\r\n\r\n");
         assert!(r.starts_with("HTTP/1.1 207") && r.contains("/Album%20One/01%20Song.mp3") && r.contains("<D:getcontentlength>10<"), "{r}");
+        // a web page's own name made to point here
+        assert!(http(p, "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 403"));
+        for host in ["192.168.0.5:8080", "[fe80::1]:80", "pixel", "pixel.local"] {
+            assert!(http(p, &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).starts_with("HTTP/1.1 200"), "{host}");
+        }
         // read-only: no writes, no escaping the folder
         assert!(http(p, "DELETE /secret.txt HTTP/1.1\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 403"));
         assert!(http(p, "GET /../../etc/passwd HTTP/1.1\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 400"));

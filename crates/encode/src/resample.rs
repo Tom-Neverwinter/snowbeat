@@ -1,8 +1,8 @@
 //! Sample-rate conversion, for the player's output and the converter.
 
-/// Streaming stereo resampler: windowed-sinc (64 taps unless asked for more, Blackman window, 512 table phases interpolated), low-passed
-/// below the lower Nyquist when going down so nothing folds back. Used to change a track's rate without reopening
-/// the output (crossfades, gapless across a rate change) and for the pitch shift. Holds back 32 input frames of
+/// Streaming stereo resampler: windowed-sinc (64 taps at the lower rate unless asked for more, Blackman window, 512 table phases
+/// interpolated), low-passed below the lower Nyquist when going down so nothing folds back. Used to change a track's rate without reopening
+/// the output (crossfades, gapless across a rate change) and for the pitch shift. Holds back half its taps in
 /// lookahead, so the last ~0.7 ms of a stream stays inside.
 pub struct StereoResampler {
     src_rate: u32,
@@ -21,7 +21,10 @@ const PHASES: usize = 512;
 
 impl StereoResampler {
     pub fn new(src_rate: u32, dst_rate: u32) -> Self {
-        Self::with_half(src_rate, dst_rate, 32, 0.95)
+        // going down, the lower rate sets the filter's steepness, so it needs more input frames (96 to 44.1 kHz with 64
+        // taps: 20 kHz 2.5 dB down, and false tones at -54 dB)
+        let down = (src_rate as f64 / dst_rate.max(1) as f64).round().clamp(1.0, 8.0) as usize;
+        Self::with_half(src_rate, dst_rate, 32 * down, 0.95)
     }
 
     /// `half`: input frames on each side (more = a steeper filter, more work); `edge`: the cutoff, as a fraction of

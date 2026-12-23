@@ -125,7 +125,7 @@ impl FormatReader for MpaReader {
 
                 // Adjust for gapless playback.
                 if options.enable_gapless {
-                    params.with_n_frames(num_frames - u64::from(delay) - u64::from(padding));
+                    params.with_n_frames(num_frames.saturating_sub(u64::from(delay) + u64::from(padding))); // Snowbeat patch: a broken tag
                 }
                 else {
                     params.with_n_frames(num_frames);

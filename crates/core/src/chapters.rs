@@ -65,7 +65,7 @@ fn read_moov(f: &mut std::fs::File, first: [u8; 10]) -> Option<Vec<u8>> {
         if size < 8 {
             return None;
         }
-        pos += size;
+        pos = pos.checked_add(size)?; // a made-up size went round to the same place for ever
     }
 }
 

@@ -2749,6 +2749,59 @@ fn mp3_and_aac_line_up_with_the_original() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The length of an AAC file is what it plays, and after a seek it sounds as it does played through to there: at the
+/// right place, HE-AAC with its treble at once.
+#[test]
+fn aac_seeks_land_right_and_sound_whole() {
+    use chelys_aac::{Config, Encoder, Profile, Rate};
+    let dir = std::env::temp_dir().join(format!("player-aacseek-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut seed = 1u32;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / 8_388_608.0 - 1.0
+    };
+    // noise (sound at every frequency), swelling, so that every place is different
+    let pcm: Vec<f32> = (0..44_100 * 4).flat_map(|t| [0.3 * noise() * (1.0 + (t as f32 / 3_000.0).sin()) * 0.5; 2]).collect();
+    // how much is in the top half of what 44.1 kHz can hold
+    let treble = |v: &[f32]| v.as_chunks::<8>().0.iter().map(|w| ((w[0] - 2.0 * w[2] + w[4]) as f64 / 4.0).powi(2)).sum::<f64>();
+    for (name, profile, kbps) in [("lc.aac", Profile::Lc, 128_000), ("he.aac", Profile::He, 64_000), ("lc.m4a", Profile::Lc, 128_000), ("he.m4a", Profile::He, 64_000)] {
+        let config = Config::new(44_100, 2, Rate::Constant { bits_per_second: kbps }).profile(profile);
+        let mut file = Vec::new();
+        if name.ends_with("m4a") {
+            let mut enc = chelys_mp4::aac::encode::Encoder::new(config).unwrap();
+            enc.encode_interleaved(&pcm).unwrap();
+            enc.finish(&mut file).unwrap();
+        } else {
+            let mut enc = Encoder::new(config).unwrap();
+            enc.encode_interleaved(&pcm, &mut file).unwrap();
+            enc.finish(&mut file);
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, file).unwrap();
+        let whole: Vec<f32> = {
+            let mut d = player_core::decode::Decoder::open(&path).unwrap();
+            let v: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().collect();
+            assert_eq!(d.frames, Some(v.len() as u64 / 2), "{name}");
+            v
+        };
+        for ms in [0u64, 50, 1_000, 1_730, 3_000] {
+            // before anything has played, and again after
+            let mut d = player_core::decode::Decoder::open(&path).unwrap();
+            for round in 0..2 {
+                d.seek(ms).unwrap();
+                let got: Vec<f32> = std::iter::from_fn(|| d.next()).flatten().take(8_820).collect();
+                let want = &whole[ms as usize * 441 / 10 * 2..][..8_820]; // 0.1 s
+                let err = got.iter().zip(want).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>() / want.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+                let top = 10.0 * (treble(&got) / treble(want)).log10();
+                println!("{name} {ms} ms, round {round}: error {:.0} dB, treble {top:+.1} dB", 10.0 * err.max(1e-20).log10());
+                assert!(err < if profile == Profile::Lc { 1e-6 } else { 0.1 } && top.abs() < 1.0, "{name} at {ms} ms");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 5.1 AAC (which starts with the centre) is mixed down right: each speaker on its own side, the centre and the bass on
 /// both. Played as surround, each speaker comes alone in its own channel.
 #[test]
@@ -2805,6 +2858,13 @@ fn an_unreadable_playlist_is_not_replaced() {
     std::fs::create_dir_all(dir.join("bak.sqlite.part/x")).unwrap(); // in the way of the new one
     assert!(lib.backup_to(&bak).is_err());
     player_core::library::Library::check_backup(&bak).unwrap();
+    // a backup with a hole in it isn't accepted
+    let mut b = std::fs::read(&bak).unwrap();
+    let n = b.len();
+    b[n / 4..n / 2].fill(0);
+    let holed = dir.join("holed.sqlite");
+    std::fs::write(&holed, b).unwrap();
+    assert!(player_core::library::Library::check_backup(&holed).is_err());
     drop(lib);
     let _ = std::fs::remove_dir_all(&dir);
 }
