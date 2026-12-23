@@ -476,6 +476,18 @@ impl<T: 'static> EventLoop<T> {
                     {
                         input_status = InputStatus::Unhandled
                     },
+                    // Snowbeat patch: media keys (a wired headset, a keyboard) go on to the Activity, which hands them
+                    // to the media session. Taken here, they did nothing while the app was on the screen.
+                    Keycode::MediaPlay
+                    | Keycode::MediaPause
+                    | Keycode::MediaPlayPause
+                    | Keycode::MediaStop
+                    | Keycode::MediaNext
+                    | Keycode::MediaPrevious
+                    | Keycode::MediaRewind
+                    | Keycode::MediaFastForward
+                    | Keycode::MediaRecord
+                    | Keycode::Headsethook => input_status = InputStatus::Unhandled,
                     keycode => {
                         let state = match key.action() {
                             KeyAction::Down => event::ElementState::Pressed,
