@@ -11,7 +11,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use opus_pure::{CafOpusReader, MAX_PACKET_SAMPLES, OggOpusReader, OpusDecoder, OpusMSDecoder, Trim};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -151,12 +151,36 @@ fn parse_itunsmpb(v: &str) -> Option<(u32, u64)> {
     (valid > 0).then_some((lead, valid))
 }
 
+/// Which of a block's `frames` are part of the song: not the encoder's lead-in (`skip` more frames) nor what comes after
+/// its end (`left` frames away, when known). None: all lead-in, on to the next block. Empty: the song is over.
+fn kept(skip: &mut usize, left: &mut Option<u64>, frames: usize) -> Option<std::ops::Range<usize>> {
+    let drop = (*skip).min(frames);
+    *skip -= drop;
+    if drop == frames {
+        return None;
+    }
+    let mut keep = frames - drop;
+    if let Some(left) = left {
+        keep = (keep as u64).min(*left) as usize;
+        *left -= keep as u64;
+    }
+    Some(drop..drop + keep)
+}
+
+fn interleave(l: &[f32], r: &[f32]) -> Vec<f32> {
+    let mut v = vec![0.0; l.len() * 2];
+    for ((f, l), r) in v.as_chunks_mut::<2>().0.iter_mut().zip(l).zip(r) {
+        *f = [*l, *r];
+    }
+    v
+}
+
 /// ITU-R BS.775 surround-to-stereo downmix (mono duplicated, stereo unchanged, 3..=8+ channels unity-sum normalized so peaks <= 1.0).
 pub fn downmix_to_stereo(samples: &[f32], ch: usize) -> Vec<f32> {
     const C: f32 = std::f32::consts::FRAC_1_SQRT_2;
     match ch {
         0 => Vec::new(),
-        1 => samples.iter().flat_map(|&x| [x, x]).collect(),
+        1 => interleave(samples, samples),
         2 => samples.to_vec(),
         3 => {
             // 1 / (1 + 1/sqrt(2)) = 0.5857864
@@ -1013,6 +1037,11 @@ impl Decoder {
                     }
                     let spec = *a.spec();
                     let ch = spec.channels.count();
+                    // most songs: stereo floats, put together right here, in one go
+                    if let (AudioBufferRef::F32(a), 2) = (&a, ch) {
+                        let Some(keep) = kept(&mut self.skip, &mut self.remaining_valid, a.frames()) else { continue };
+                        return (!keep.is_empty()).then(|| interleave(&a.chan(0)[keep.clone()], &a.chan(1)[keep]));
+                    }
                     if buf.as_ref().is_none_or(|b| b.capacity() < a.capacity() * ch) {
                         *buf = Some(SampleBuffer::new(a.capacity() as u64, spec));
                     }
@@ -1066,22 +1095,11 @@ impl Decoder {
                 }
                 Inner::Custom(_) => unreachable!(),
             };
-            let frames = x.len() / ch;
-            let drop = self.skip.min(frames);
-            self.skip -= drop;
-            if drop == frames {
-                continue;
+            let Some(keep) = kept(&mut self.skip, &mut self.remaining_valid, x.len() / ch) else { continue };
+            if keep.is_empty() {
+                return None;
             }
-            let mut x = &x[drop * ch..];
-            if let Some(rem) = &mut self.remaining_valid {
-                let avail = (x.len() / ch) as u64;
-                let keep = avail.min(*rem);
-                *rem -= keep;
-                x = &x[..(keep as usize) * ch];
-                if x.is_empty() {
-                    return None;
-                }
-            }
+            let x = &x[keep.start * ch..keep.end * ch];
             return Some(if self.native && ch > 2 { x.to_vec() } else { downmix_to_stereo(x, ch) });
         }
     }
@@ -1337,25 +1355,6 @@ fn folder_art(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(imgs.first()?).ok()
 }
 
-/// What decoding costs, in ns per frame, for each file in `DECODE_FILES` (`;` between; `--ignored --nocapture`).
-#[cfg(test)]
-#[test]
-#[ignore]
-fn cost_per_format() {
-    for f in std::env::var("DECODE_FILES").unwrap().split(';') {
-        let mut best = f64::MAX;
-        for _ in 0..3 {
-            let mut d = Decoder::open(Path::new(f)).unwrap();
-            let (t, mut n) = (std::time::Instant::now(), 0);
-            while let Some(b) = d.next() {
-                n += b.len() / 2;
-            }
-            best = best.min(t.elapsed().as_nanos() as f64 / n as f64);
-        }
-        println!("{f:<12} {best:7.1} ns/frame");
-    }
-}
-
 /// Opus 5.1 comes out in WAV order: a tone put on each speaker in turn is loudest where that speaker belongs.
 #[cfg(test)]
 #[test]
@@ -1376,5 +1375,34 @@ fn opus_surround_is_put_in_wav_order() {
         }
         let loudest = (0..6).max_by(|a, b| e[*a].total_cmp(&e[*b])).unwrap();
         assert_eq!(loudest, to, "Vorbis channel {from}: {e:?}");
+    }
+}
+
+/// What decoding costs, in ns per frame of output, and a fingerprint of the exact samples: a quicker decoder has to give
+/// the same one. Decodes every song in the folder `SONGS` (`--ignored --nocapture`; on the phone, `taskset 1` for a small
+/// core). Fingerprints only compare on the same kind of machine.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn decode_cost() {
+    let dir = std::env::var("SONGS").expect("SONGS=<folder>");
+    let mut songs: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    songs.sort();
+    for song in songs {
+        let (mut best, mut print, mut frames) = (f64::MAX, 0, 0);
+        for _ in 0..3 {
+            let mut d = Decoder::open(&song).unwrap();
+            (print, frames) = (0xcbf2_9ce4_8422_2325u64, 0);
+            let mut spent = std::time::Duration::ZERO;
+            loop {
+                let t = std::time::Instant::now();
+                let Some(pcm) = d.next() else { break };
+                spent += t.elapsed();
+                frames += pcm.len() / 2;
+                print = pcm.iter().fold(print, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
+            }
+            best = best.min(spent.as_nanos() as f64 / frames.max(1) as f64);
+        }
+        println!("{:<24} {best:7.1} ns/frame  {frames:>9} frames  {print:016x}", song.file_name().unwrap().to_string_lossy());
     }
 }

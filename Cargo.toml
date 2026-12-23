@@ -21,3 +21,5 @@ winit = { path = "vendor/winit" }
 chelys-mp3 = { path = "vendor/chelys-mp3" }
 # symphonia-format-isomp4 0.5.5 that doesn't reserve gigabytes on a broken file's say-so (see "Snowbeat patch")
 symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }
+# symphonia-bundle-mp3 0.5.5 with quicker transforms and the very same output (see "Snowbeat patch")
+symphonia-bundle-mp3 = { path = "vendor/symphonia-bundle-mp3" }
