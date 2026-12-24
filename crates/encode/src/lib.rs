@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
 use opus_pure::{
-    Application, CafOpusWriter, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead, OpusTags,
+    Application, CafOpusWriter, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead, OpusTags, Signal,
 };
+use std::borrow::Cow;
 
 mod aac;
 #[cfg(target_os = "android")]
@@ -158,8 +159,36 @@ pub fn encode_pcm_with_progress(
     fmt: EncodeFormat,
     progress: Option<&dyn Fn(f32)>,
 ) -> Result<(), String> {
-    if samples_stereo.len() < 2 || !samples_stereo.len().is_multiple_of(2) {
-        return Err("encode_pcm requires non-empty interleaved stereo samples".into());
+    encode_any(samples_stereo, 2, rate, tags, dst, fmt, progress)
+}
+
+/// [`encode_pcm`] for mono or stereo: `samples` interleaved with `channels` (1 or 2) channels. MP3, Ogg Opus and
+/// FLAC keep mono as one channel; the other formats get it doubled to stereo.
+pub fn encode_pcm_channels(
+    samples: &[f32],
+    channels: u16,
+    rate: u32,
+    tags: &Tags,
+    dst: &Path,
+    fmt: EncodeFormat,
+) -> Result<(), String> {
+    encode_any(samples, channels, rate, tags, dst, fmt, None)
+}
+
+fn encode_any(
+    samples: &[f32],
+    ch: u16,
+    rate: u32,
+    tags: &Tags,
+    dst: &Path,
+    fmt: EncodeFormat,
+    progress: Option<&dyn Fn(f32)>,
+) -> Result<(), String> {
+    if !matches!(ch, 1 | 2) {
+        return Err(format!("encode_pcm takes 1 or 2 channels, not {ch}"));
+    }
+    if samples.is_empty() || !samples.len().is_multiple_of(ch as usize) {
+        return Err(format!("encode_pcm requires non-empty interleaved samples ({ch} channels)"));
     }
     if rate == 0 {
         return Err("encode_pcm requires a non-zero sample rate".into());
@@ -174,21 +203,23 @@ pub fn encode_pcm_with_progress(
         cb(0.48);
     }
 
+    // for the stereo-only encoders
+    let stereo = || if ch == 2 { Cow::Borrowed(samples) } else { doubled(samples) };
     let tmp = dst.with_extension(format!("{}.part", fmt.extension()));
     let res = match fmt {
-        EncodeFormat::Mp3 { kbps } => encode_mp3(samples_stereo, rate, tags, &tmp, kbps, progress),
-        EncodeFormat::M4aAlac => encode_m4a_alac(samples_stereo, rate, tags, &tmp, progress),
-        EncodeFormat::M4aAac { kbps } => encode_m4a_aac(samples_stereo, rate, tags, &tmp, kbps, progress),
-        EncodeFormat::Flac => encode_flac(samples_stereo, rate, tags, &tmp, progress),
+        EncodeFormat::Mp3 { kbps } => encode_mp3(samples, ch, rate, tags, &tmp, kbps, progress),
+        EncodeFormat::M4aAlac => encode_m4a_alac(&stereo(), rate, tags, &tmp, progress),
+        EncodeFormat::M4aAac { kbps } => encode_m4a_aac(&stereo(), rate, tags, &tmp, kbps, progress),
+        EncodeFormat::Flac => encode_flac(samples, ch, rate, tags, &tmp, progress),
         EncodeFormat::Opus { kbps } | EncodeFormat::OggOpus { kbps } => {
-            encode_ogg_opus(samples_stereo, rate, tags, &tmp, kbps, progress)
+            encode_ogg_opus(samples, ch, rate, tags, &tmp, kbps, progress)
         }
-        EncodeFormat::CafOpus { kbps } => encode_caf_opus(samples_stereo, rate, &tmp, kbps, progress),
-        EncodeFormat::Wav16 => encode_wav(samples_stereo, rate, tags, &tmp, WavDepth::Int16),
-        EncodeFormat::Wav24 => encode_wav(samples_stereo, rate, tags, &tmp, WavDepth::Int24),
-        EncodeFormat::Wav32Float => encode_wav(samples_stereo, rate, tags, &tmp, WavDepth::Float32),
-        EncodeFormat::Aiff16 => encode_aiff16(samples_stereo, rate, tags, &tmp),
-        EncodeFormat::Tta => encode_tta(samples_stereo, rate, tags, &tmp, progress),
+        EncodeFormat::CafOpus { kbps } => encode_caf_opus(&stereo(), rate, &tmp, kbps, progress),
+        EncodeFormat::Wav16 => encode_wav(&stereo(), rate, tags, &tmp, WavDepth::Int16),
+        EncodeFormat::Wav24 => encode_wav(&stereo(), rate, tags, &tmp, WavDepth::Int24),
+        EncodeFormat::Wav32Float => encode_wav(&stereo(), rate, tags, &tmp, WavDepth::Float32),
+        EncodeFormat::Aiff16 => encode_aiff16(&stereo(), rate, tags, &tmp),
+        EncodeFormat::Tta => encode_tta(&stereo(), rate, tags, &tmp, progress),
     };
 
     if let Err(e) = res {
@@ -201,6 +232,21 @@ pub fn encode_pcm_with_progress(
         cb(1.0);
     }
     Ok(())
+}
+
+fn doubled(mono: &[f32]) -> Cow<'_, [f32]> {
+    mono.iter().flat_map(|&s| [s, s]).collect()
+}
+
+/// [`resample_stereo`] for one or two channels.
+fn resample(samples: &[f32], ch: u16, from: u32, to: u32) -> Cow<'_, [f32]> {
+    if from == to {
+        Cow::Borrowed(samples)
+    } else if ch == 2 {
+        resample_stereo(samples, from, to).into()
+    } else {
+        resample_stereo(&doubled(samples), from, to).into_iter().step_by(2).collect()
+    }
 }
 
 // =============================================================================
@@ -259,7 +305,7 @@ fn f32_to_i24(s: f32) -> i32 {
     (s * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32
 }
 
-/// Builds a compact ID3v2.3 tag (UTF-16LE with BOM for non-ASCII, ISO-8859-1 for pure ASCII) for MP3 and TTA.
+/// Builds a compact ID3v2.3 tag (ISO-8859-1 when every character fits, else UTF-16LE with BOM) for MP3 and TTA.
 fn build_id3v23(tags: &Tags) -> Vec<u8> {
     let mut frames = Vec::new();
     let mut add = |id: &[u8; 4], val: &str| {
@@ -267,12 +313,16 @@ fn build_id3v23(tags: &Tags) -> Vec<u8> {
         if val.is_empty() {
             return;
         }
-        let mut payload = Vec::new();
-        if val.is_ascii() {
-            payload.push(0); // ISO-8859-1
-            payload.extend_from_slice(val.as_bytes());
+        let latin1 = val.chars().all(|c| (c as u32) < 256);
+        let mut payload = vec![u8::from(!latin1)]; // 0 ISO-8859-1, 1 UTF-16 with BOM
+        if id == b"COMM" {
+            // language, then an empty description in the same encoding
+            payload.extend_from_slice(b"eng");
+            payload.extend_from_slice(if latin1 { &[0] } else { &[0xFF, 0xFE, 0, 0] });
+        }
+        if latin1 {
+            payload.extend(val.chars().map(|c| c as u8));
         } else {
-            payload.push(1); // UTF-16 with BOM
             payload.extend_from_slice(&[0xFF, 0xFE]);
             for u in val.encode_utf16() {
                 payload.extend_from_slice(&u.to_le_bytes());
@@ -296,6 +346,7 @@ fn build_id3v23(tags: &Tags) -> Vec<u8> {
     if tags.track > 0 {
         add(b"TRCK", &tags.track.to_string());
     }
+    add(b"COMM", &tags.comment);
 
     if frames.is_empty() {
         return Vec::new();
@@ -348,6 +399,7 @@ fn feed(pcm: &[f32], progress: Option<&dyn Fn(f32)>, mut encode: impl FnMut(&[f3
 
 fn encode_mp3(
     samples: &[f32],
+    ch: u16,
     rate: u32,
     tags: &Tags,
     dst: &Path,
@@ -355,18 +407,12 @@ fn encode_mp3(
     progress: Option<&dyn Fn(f32)>,
 ) -> Result<(), String> {
     let mp3_rate = nearest_lossy_rate(rate);
-    let resampled;
-    let pcm = if mp3_rate != rate {
-        resampled = resample_stereo(samples, rate, mp3_rate);
-        &resampled[..]
-    } else {
-        samples
-    };
+    let pcm = &resample(samples, ch, rate, mp3_rate);
 
     use chelys_mp3::{ChannelMode, Config, Encoder, Rate, bitrates};
     // low sample rates have lower bitrates
     let kbps = bitrates(mp3_rate).unwrap_or(&[]).iter().copied().min_by_key(|b| b.abs_diff(kbps)).unwrap_or(kbps);
-    let mode = ChannelMode::JointStereo { ms_stereo: true, intensity_stereo: false };
+    let mode = if ch == 1 { ChannelMode::Mono } else { ChannelMode::JointStereo { ms_stereo: true, intensity_stereo: false } };
     let mut enc = Encoder::new(Config::new(mp3_rate, mode, Rate::Constant { kbps }).info_tag(true)).map_err(|e| e.to_string())?;
     let tag_len = enc.info_tag_len();
     let mut mp3_audio: Vec<u8> = Vec::new();
@@ -416,31 +462,43 @@ fn build_opus_tags(tags: &Tags) -> OpusTags {
     if tags.track > 0 {
         add("TRACKNUMBER", &tags.track.to_string());
     }
+    add("COMMENT", &tags.comment);
+    for (k, v) in &tags.extra {
+        add(k, v);
+    }
     ot
 }
 
+/// The rates Opus codes natively; input at any other rate is resampled to 48 kHz.
+const OPUS_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
+
 fn encode_ogg_opus(
     samples: &[f32],
+    ch: u16,
     rate: u32,
     tags: &Tags,
     dst: &Path,
     kbps: u32,
     progress: Option<&dyn Fn(f32)>,
 ) -> Result<(), String> {
-    let resampled;
-    let pcm48 = if rate != OPUS_ENC_RATE {
-        resampled = resample_stereo(samples, rate, OPUS_ENC_RATE);
-        &resampled[..]
-    } else {
-        samples
-    };
+    let chn = ch as usize;
+    let enc_rate = if OPUS_RATES.contains(&rate) { rate } else { OPUS_ENC_RATE };
+    let pcm = &resample(samples, ch, rate, enc_rate);
 
-    let audio_frames = pcm48.len() / 2;
-    let mut enc = OpusEncoder::new(OPUS_ENC_RATE as i32, 2, Application::Audio).map_err(|e| e.to_string())?;
-    enc.bitrate_bps = (kbps.clamp(32, 510) * 1000) as i32;
+    let audio_frames = pcm.len() / chn;
+    // at speech bitrates, VOIP mode with a voice signal hint, as libopus advises
+    let voice = kbps <= 24 * ch as u32;
+    let app = if voice { Application::Voip } else { Application::Audio };
+    let mut enc = OpusEncoder::new(enc_rate as i32, chn, app).map_err(|e| e.to_string())?;
+    enc.bitrate_bps = (kbps.clamp(6, 510) * 1000) as i32;
+    if voice {
+        enc.signal_type = Some(Signal::Voice);
+    }
+    let frame = enc_rate as usize / 50; // 20 ms
+    let lookahead = enc.lookahead(); // samples at `enc_rate`
 
     let head = OpusHead::for_encoder(&enc, rate);
-    let pre_skip = head.pre_skip as usize;
+    let pre_skip = head.pre_skip as u64; // 48 kHz samples
     let mut writer = OggOpusWriter::with_tags(
         BufWriter::new(File::create(dst).map_err(|e| e.to_string())?),
         head,
@@ -448,22 +506,22 @@ fn encode_ogg_opus(
     )
     .map_err(|e| e.to_string())?;
 
-    // Pad trailing silence by `pre_skip` + remainder to a multiple of 960 so the encoder lookahead flushes all real audio.
-    let needed = audio_frames + pre_skip;
-    let n_packets = needed.div_ceil(OPUS_FRAME).max(1);
-    let final_granule = (audio_frames + pre_skip) as u64;
+    // Pad trailing silence by the lookahead + remainder to whole frames so the encoder flushes all real audio;
+    // granule positions are always 48 kHz samples.
+    let n_packets = (audio_frames + lookahead).div_ceil(frame).max(1);
+    let final_granule = pre_skip + audio_frames as u64 * u64::from(OPUS_ENC_RATE / enc_rate);
 
-    let mut frame_buf = [0.0f32; OPUS_FRAME * 2];
+    let mut frame_buf = vec![0.0f32; frame * chn];
     let mut pkt_buf = vec![0u8; MAX_PACKET_BYTES];
 
     for pkt_i in 0..n_packets {
-        let start_frame = pkt_i * OPUS_FRAME;
+        let start_frame = pkt_i * frame;
         frame_buf.fill(0.0);
         if start_frame < audio_frames {
-            let copy_frames = OPUS_FRAME.min(audio_frames - start_frame);
-            frame_buf[..copy_frames * 2].copy_from_slice(&pcm48[start_frame * 2..(start_frame + copy_frames) * 2]);
+            let copy_frames = frame.min(audio_frames - start_frame);
+            frame_buf[..copy_frames * chn].copy_from_slice(&pcm[start_frame * chn..(start_frame + copy_frames) * chn]);
         }
-        let n = enc.encode(&frame_buf, OPUS_FRAME, &mut pkt_buf).map_err(|e| e.to_string())?;
+        let n = enc.encode(&frame_buf, frame, &mut pkt_buf).map_err(|e| e.to_string())?;
         if pkt_i + 1 == n_packets {
             let dur = final_granule.saturating_sub(writer.granule() as u64) as u32;
             writer.write_packet_with_duration(&pkt_buf[..n], dur).map_err(|e| e.to_string())?;
@@ -566,6 +624,10 @@ fn build_vorbis_comment_payload(tags: &Tags) -> Vec<u8> {
     if tags.track > 0 {
         push("TRACKNUMBER", &tags.track.to_string());
     }
+    push("COMMENT", &tags.comment);
+    for (k, v) in &tags.extra {
+        push(k, v);
+    }
     if entries.is_empty() {
         return Vec::new();
     }
@@ -584,6 +646,7 @@ fn build_vorbis_comment_payload(tags: &Tags) -> Vec<u8> {
 
 fn encode_flac(
     samples: &[f32],
+    ch: u16,
     rate: u32,
     tags: &Tags,
     dst: &Path,
@@ -593,7 +656,7 @@ fn encode_flac(
     let cfg = flacenc::config::Encoder::default()
         .into_verified()
         .map_err(|e| format!("FLAC config error: {e:?}"))?;
-    let src = flacenc::source::MemSource::from_samples(&pcm_i32, 2, 16, rate as usize);
+    let src = flacenc::source::MemSource::from_samples(&pcm_i32, ch as usize, 16, rate as usize);
     let stream = flacenc::encode_with_fixed_block_size(&cfg, src, cfg.block_size)
         .map_err(|e| format!("FLAC encode failed: {e}"))?;
 
@@ -1648,5 +1711,128 @@ mod output_path_tests {
         assert_eq!(output_path_for(Path::new("B/01 Intro.flac"), &dir, fmt), dir.join("01 Intro (2).mp3"));
         // converting a file in the output folder to its own format never writes over it
         assert_eq!(output_path_for(&dir.join("01 Intro.mp3"), &dir, fmt), dir.join("01 Intro (2).mp3"));
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    fn tone(rate: u32, ch: usize, secs: f32) -> Vec<f32> {
+        (0..(rate as f32 * secs) as usize)
+            .flat_map(|n| std::iter::repeat_n((n as f32 * std::f32::consts::TAU * 700.0 / rate as f32).sin() * 0.25, ch))
+            .collect()
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("player-encode-{}-{name}", std::process::id()))
+    }
+
+    /// (id, body) of each ID3v2.3 frame.
+    fn id3_frames(t: &[u8]) -> Vec<(String, Vec<u8>)> {
+        assert_eq!(&t[..6], b"ID3\x03\x00\x00");
+        let size = t[6..10].iter().fold(0usize, |a, &b| a << 7 | b as usize);
+        assert_eq!(size, t.len() - 10);
+        let (mut out, mut i) = (Vec::new(), 10);
+        while i < t.len() {
+            let n = u32::from_be_bytes(t[i + 4..i + 8].try_into().unwrap()) as usize;
+            out.push((String::from_utf8_lossy(&t[i..i + 4]).into_owned(), t[i + 10..i + 10 + n].to_vec()));
+            i += 10 + n;
+        }
+        out
+    }
+
+    /// Latin-1 whenever every character fits (not only ASCII); COMM is "eng" with an empty description, in
+    /// UTF-16 with a byte-order mark on both strings when the text needs it.
+    #[test]
+    fn id3_latin1_and_comment_frames() {
+        let t = build_id3v23(&Tags {
+            title: "TG 1".into(),
+            artist: "RID 7 Ünit".into(),
+            comment: "TG=1; RID=7; 東京".into(),
+            ..Tags::default()
+        });
+        let f = id3_frames(&t);
+        let ids: Vec<&str> = f.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(ids, ["TIT2", "TPE1", "COMM"]);
+        assert_eq!(f[1].1, [&[0u8][..], b"RID 7 ", &[0xDC], b"nit"].concat());
+        let c = &f[2].1;
+        assert_eq!(&c[..10], b"\x01eng\xFF\xFE\x00\x00\xFF\xFE");
+        let text: Vec<u16> = c[10..].chunks(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+        assert_eq!(String::from_utf16(&text).unwrap(), "TG=1; RID=7; 東京");
+        let f = id3_frames(&build_id3v23(&Tags { comment: "TG=9021".into(), ..Tags::default() }));
+        assert_eq!(f, [("COMM".to_string(), b"\x00eng\x00TG=9021".to_vec())]);
+        assert!(build_id3v23(&Tags::default()).is_empty());
+    }
+
+    /// 8 kHz mono speech stays one channel at 8 kHz, at 16 kbps, with the exact length, the comment and the extra
+    /// fields; decodes to about the input's level.
+    #[test]
+    fn opus_mono_speech_keeps_channels_rate_length_and_tags() {
+        let pcm = tone(8000, 1, 1.5);
+        let p = tmp("speech.opus");
+        let tags = Tags {
+            comment: "TG=9021; RID=5;".into(),
+            extra: vec![("TG".into(), "9021".into()), ("RID".into(), "5".into())],
+            ..Tags::default()
+        };
+        encode_pcm_channels(&pcm, 1, 8000, &tags, &p, EncodeFormat::Opus { kbps: 16 }).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        for c in ["COMMENT=TG=9021; RID=5;", "TG=9021", "RID=5"] {
+            assert!(b.windows(c.len()).any(|w| w == c.as_bytes()), "{c}");
+        }
+        // 16 kbps for 1.5 s is 3 KB of audio
+        assert!(b.len() < 4500, "{} bytes", b.len());
+        let mut r = opus_pure::OggOpusReader::new(std::io::Cursor::new(b)).unwrap();
+        assert_eq!((r.head().channel_count, r.head().input_sample_rate), (1, 8000));
+        let pre_skip = r.head().pre_skip as i64;
+        let mut dec = opus_pure::OpusDecoder::new(8000, 1).unwrap();
+        let (mut out, mut last) = (Vec::new(), 0);
+        let mut buf = vec![0f32; 960];
+        while let Some(pkt) = r.read_packet().unwrap() {
+            let n = dec.decode(&pkt.data, 960, &mut buf).unwrap();
+            out.extend_from_slice(&buf[..n]);
+            last = pkt.page_granule;
+        }
+        assert_eq!(last - pre_skip, 72_000, "1.5 s in 48 kHz samples");
+        let rms = |x: &[f32]| (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+        let got = rms(&out[out.len() / 4..out.len() * 3 / 4]);
+        assert!((got / (0.25 / 2f64.sqrt()) - 1.0).abs() < 0.25, "level {got:.3}");
+    }
+
+    /// Speech and music: every frame at the bitrate asked for, one channel for mono, and the right length.
+    #[test]
+    fn mp3_keeps_channels_rate_and_bitrate() {
+        for (rate, ch, kbps, header) in [(8000, 1, 16, [0xE3, 0x28, 0xC0]), (16000, 1, 16, [0xF3, 0x28, 0xC0]), (16000, 2, 32, [0xF3, 0x48, 0x40]), (44100, 2, 192, [0xFB, 0xB0, 0x40])] {
+            let p = tmp(&format!("{rate}-{ch}.mp3"));
+            encode_pcm_channels(&tone(rate, ch, 4.0), ch as u16, rate, &Tags::default(), &p, EncodeFormat::Mp3 { kbps }).unwrap();
+            let b = std::fs::read(&p).unwrap();
+            std::fs::remove_file(&p).unwrap();
+            // sync, version, rate, bitrate and channel mode (the padding and joint-stereo tool bits vary)
+            assert_eq!([b[0], b[1] | 1, b[2] & 0xFC, b[3] & 0xC0], [0xFF, header[0], header[1], header[2]], "{rate} Hz x{ch}");
+            let want = kbps as usize * 1000 / 8 * 4;
+            assert!((want..want + want / 10).contains(&b.len()), "{rate} Hz x{ch}: {} bytes, not about {want}", b.len());
+        }
+    }
+
+    /// FLAC keeps one channel and every 16-bit sample.
+    #[test]
+    fn flac_mono_is_one_channel() {
+        let p = tmp("mono.flac");
+        encode_pcm_channels(&tone(8000, 1, 0.5), 1, 8000, &Tags::default(), &p, EncodeFormat::Flac).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!((u32::from_be_bytes([0, b[18], b[19], b[20]]) >> 4, b[20] >> 1 & 7), (8000, 0));
+    }
+
+    #[test]
+    fn mono_resamples_like_stereo_and_bad_input_is_refused() {
+        let m = tone(8000, 1, 0.5);
+        let two = resample_stereo(&tone(8000, 2, 0.5), 8000, 48000);
+        assert!(resample(&m, 1, 8000, 48000).iter().eq(two.iter().step_by(2)));
+        for (n, ch) in [(0, 1), (3, 2), (6, 3), (4, 0)] {
+            assert!(encode_pcm_channels(&vec![0.0; n], ch, 8000, &Tags::default(), &tmp("bad.wav"), EncodeFormat::Wav16).is_err());
+        }
     }
 }

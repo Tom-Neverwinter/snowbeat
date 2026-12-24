@@ -23,4 +23,8 @@ pub struct Tags {
     /// `iTunSMPB` MP4/M4A gapless encoder delay (samples) and valid sample count, when tagged.
     pub gapless_lead: u32,
     pub gapless_valid: Option<u64>,
+    /// Free-text comment: ID3 `COMM` (MP3, TTA), Vorbis `COMMENT` (FLAC, Opus). Written, not read.
+    pub comment: String,
+    /// More Vorbis comment fields (`KEY`, value) for FLAC and Opus, written after the others.
+    pub extra: Vec<(String, String)>,
 }
